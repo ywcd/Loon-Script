@@ -1,7 +1,9 @@
 /**
  * loon-harvest.js —— Loon 凭证采集器（手机 App → 青龙）
  * ============================================================
- * v1.9.1 ｜ 2026-11-26 ｜ 凭据走 Loon argument，文件本身可公开
+ * v1.11 ｜ 2026-11-30 ｜ 凭据走 Loon argument，文件本身可公开
+ *      1.11：成功通知默认全静默（只报新账号）；notify_ok=1 → 同一平台 12h 一条、=2 → 每次都弹。
+ *            去掉「采到 JD_WSKEY 必弹」的后门 —— 京东 CK/jskey 轮换太频，老大嫌提醒多。
  *      1.9.1：同一 cron 加 10 分钟触发闸门（特价版并发曾 16 秒触发 180 共 17 次）
  *      1.9：主面板取票返回 200 但无 token（tailnet 节点假成功）时，自动改走 panel2（LAN，DIRECT）
  *      1.8：特价版只带 wskey/pin_hash 时，按 JD_COOKIE 的 unionwsws/pwdt_id 同值或 pin_hash 配对 pin，写 pin#jskey
@@ -108,7 +110,7 @@ function currentSsid() {
 }
 
 const CFG = {
-  version: 'harvest-1.10',
+  version: 'harvest-1.11',
 
   /* 青龙面板 —— 手机要和服务器同一局域网（京东 Mesh 后面也能通，走 NAT） */
   panel: ARG.panel || ARG.PANEL || '',
@@ -1515,17 +1517,21 @@ function main() {
         ? ('任务 ' + cronRes.id + (cronRes.ok ? ' 已触发' : ' 触发失败'))
         : '无需触发任务';
       log(plat.id + ' | done | ' + parts.join(' ｜ ') + ' | ' + cronText);
-      /* 2026-11-25：京东 App 的 pt_key 每次开屏都会换一把，照「值变了就提示」会变成天天刷屏。
-         现在只有「新账号」或「采到 JD_WSKEY」才立刻提示；其余 6 小时最多一条。 */
+      /* 2026-11-30 老大定：「京东抓 CK / jskey 提醒好多，减少一些」。
+         京东的 pt_key、jskey 每次开屏都轮换，按「值变了就提示」必然刷屏（v1.10 还给 JD_WSKEY 开了后门）。
+         现在：
+           · 默认（notify_ok 不写/写 0）—— 成功**全静默**，只有「首次出现的新账号」弹一条；
+           · &notify_ok=1 —— 同一平台 12 小时最多一条（想偶尔看一眼时用）；
+           · &notify_ok=2 —— 旧行为，每次都弹（排障才用）。
+         失败通知不受影响，仍是同一错误 30 分钟一条。 */
       const isNewAcct = real.some(function (a) { return a.isNew; });
-      const isKeyCap = real.some(function (a) { return a.env === 'JD_WSKEY'; });
       const lastNt = Number(prefGet('nt_' + plat.id, 0));
-      /* 1.10：成功通知默认静音（notify_ok=0）。要恢复 6 小时一条，配置里加 &notify_ok=1 */
       const NOTIFY_OK = String(ARG.notify_ok || '0');
-      const throttled = (NOTIFY_OK === '0' && !isNewAcct)
-        || (!isNewAcct && !isKeyCap && (NOW - lastNt < 6 * 3600 * 1000));
+      const quietMs = NOTIFY_OK === '2' ? 0
+        : (NOTIFY_OK === '1' ? 12 * 3600 * 1000 : Infinity);
+      const throttled = !isNewAcct && (NOW - lastNt < quietMs);
       if (throttled) {
-        log(plat.id + ' | done-silent | 已在 ' + Math.round((NOW - lastNt) / 60000) + ' 分钟前提示过，这次不弹');
+        log(plat.id + ' | done-silent | 成功通知已静音（notify_ok=' + NOTIFY_OK + '），这次不弹');
       } else {
         prefSet('nt_' + plat.id, String(NOW));
         notify('已采集 · ' + plat.name + ' ✅', parts.join('、') + '，' + cronText,
