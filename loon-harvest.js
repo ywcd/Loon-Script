@@ -1,7 +1,9 @@
 /**
  * loon-harvest.js —— Loon 凭证采集器（手机 App → 青龙）
  * ============================================================
- * v1.11 ｜ 2026-11-30 ｜ 凭据走 Loon argument，文件本身可公开
+ * v1.12 ｜ 2026-11-30 ｜ 凭据走 Loon argument，文件本身可公开
+ *      1.12：默认不再触发 180（wskey→CK 换不出来，白跑还发 ❌）；要恢复配置加 &cron_jdconvert=180。
+ *            172（补指纹）照旧触发。
  *      1.11：成功通知默认全静默（只报新账号）；notify_ok=1 → 同一平台 12h 一条、=2 → 每次都弹。
  *            去掉「采到 JD_WSKEY 必弹」的后门 —— 京东 CK/jskey 轮换太频，老大嫌提醒多。
  *      1.9.1：同一 cron 加 10 分钟触发闸门（特价版并发曾 16 秒触发 180 共 17 次）
@@ -110,7 +112,7 @@ function currentSsid() {
 }
 
 const CFG = {
-  version: 'harvest-1.11',
+  version: 'harvest-1.12',
 
   /* 青龙面板 —— 手机要和服务器同一局域网（京东 Mesh 后面也能通，走 NAT） */
   panel: ARG.panel || ARG.PANEL || '',
@@ -120,8 +122,11 @@ const CFG = {
 
   /* 触发哪个青龙任务（0 = 不触发） */
   cron: {
-    jdSync: 172,        // 京东Cookie同步（补指纹）
-    jdConvert: 180,     // 京东-Wskey换CK
+    jdSync: 172,     // 京东Cookie同步（补指纹）
+    /* 2026-11-30 老大定「更彻底」：wskey→CK 早就换不出来（jd-cphdeveloper-m 全 no access），
+       180 每跑一次白烧 7 秒、还可能发 ❌。默认不再触发（0）。
+       要恢复：配置 argument 加 &cron_jdconvert=180。 */
+    jdConvert: (function () { var n = parseInt(ARG.cron_jdconvert, 10); return isNaN(n) ? 0 : n; })(),  // 京东-Wskey换CK（默认关）
   },
 
   /* ★ 2026-11-10 v6：设备指纹的「配置兜底」。
