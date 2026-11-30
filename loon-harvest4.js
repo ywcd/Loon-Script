@@ -1,7 +1,9 @@
 /**
  * loon-harvest.js —— Loon 凭证采集器（手机 App → 青龙）
  * ============================================================
- * v1.9.1 ｜ 2026-11-26 ｜ 凭据走 Loon argument，文件本身可公开
+ * v1.11 ｜ 2026-11-30 ｜ 凭据走 Loon argument，文件本身可公开
+ *      1.11：成功通知默认全静默（只报新账号）；notify_ok=1 → 同一平台 12h 一条、=2 → 每次都弹。
+ *            去掉「采到 JD_WSKEY 必弹」的后门 —— 京东 CK/jskey 轮换太频，老大嫌提醒多。
  *      1.9.1：同一 cron 加 10 分钟触发闸门（特价版并发曾 16 秒触发 180 共 17 次）
  *      1.9：主面板取票返回 200 但无 token（tailnet 节点假成功）时，自动改走 panel2（LAN，DIRECT）
  *      1.8：特价版只带 wskey/pin_hash 时，按 JD_COOKIE 的 unionwsws/pwdt_id 同值或 pin_hash 配对 pin，写 pin#jskey
@@ -108,7 +110,7 @@ function currentSsid() {
 }
 
 const CFG = {
-  version: 'harvest-1.10',
+  version: 'harvest-1.11',
 
   /* 青龙面板 —— 手机要和服务器同一局域网（京东 Mesh 后面也能通，走 NAT） */
   panel: ARG.panel || ARG.PANEL || '',
@@ -753,6 +755,66 @@ function countKeys(s) {
 
 /* ── 京东 ─────────────────────────────────────────────── */
 function handleJd(ctx) {
+  /* ★ 2026-11-28 h5st 探针（为 jskey→CK 找京喜 App 的 h5st appId）
+     背景：jskey 换 pt_key 只剩「h5st + 京喜自己的 appId」这一条路，
+           主站 appId（j2y2p21v7jjyie25）京东不认，京喜那个我们又不知道。
+     h5st 是 10 段分号串，第 2 段就是该 App 的 appId。
+     这里把所有 *.jd.com 请求里的 h5st（query 或 header）记到 JD_H5ST_APPID：
+       每行 `时:分:秒 appid=xxx ua=<UA前20> url=<URL前70>`
+     节流：同一 appid 只记一次（去重），最多留 20 行，不刷爆青龙。 */
+  const _h5stProbe = (function () {
+    try {
+      const h = String(ctx.host || '');
+      if (!/(^|\.)jd\.com$/i.test(h)) return [];
+      /* 2026-11-28 v2：h5st 可能不在 URL 而在 POST body 里（api.m.jd.com 多为 POST），
+         所以 url / body / header 三处都查。查不到也不静默返回 —— 记一条 noh5st 诊断行，
+         带上 URL 与 body 前 80 字符，用来判断「脚本没生效」还是「请求真不带 h5st」。 */
+      let h5 = paramOf(ctx.url, ctx.body, 'h5st') || getHeader(reqHeaders, 'h5st') || getHeader(reqHeaders, 'x-h5st') || '';
+      try { h5 = decodeURIComponent(h5); } catch (e) {}
+      const seg = String(h5).split(';');
+      let appId = (seg[1] || '').trim();
+      if (!/^[A-Za-z0-9_-]{5,40}$/.test(appId)) appId = '';
+      const ua = String(getHeader(reqHeaders, 'user-agent') || '').slice(0, 20);
+      const _d = new Date(NOW + 8 * 3600 * 1000);
+      const _p = function (n) { return (n < 10 ? '0' : '') + n; };
+      const _stamp = _p(_d.getUTCHours()) + ':' + _p(_d.getUTCMinutes()) + ':' + _p(_d.getUTCSeconds());
+      const line = appId
+        ? (_stamp + ' appid=' + appId + ' ua=' + ua + ' url=' + String(ctx.url || '').slice(0, 70))
+        : (function () {
+            /* v3：URL 会被截断导致看不到末尾参数，所以直接列参数名（不含值） */
+            const u = String(ctx.url || '');
+            const qs = u.indexOf('?') >= 0 ? u.slice(u.indexOf('?') + 1) : '';
+            const names = qs.split('&').map(function (x) { return x.split('=')[0]; })
+              .filter(function (x) { return x; });
+            const fn = (names.indexOf('functionId') >= 0)
+              ? (paramOf(u, '', 'functionId') || '').slice(0, 40) : '';
+            const hnames = Object.keys(reqHeaders || {}).map(function (k) { return String(k).toLowerCase(); })
+              .filter(function (k) { return /h5st|sign|^st$|^sv$|ep|x-rp|jdgs|j-e-c/.test(k); });
+            return _stamp + ' noh5st ua=' + ua + ' fn=' + fn
+              + ' params=[' + names.join(',') + ']'
+              + ' sigHdr=[' + hnames.join(',') + ']'
+              + ' jec=' + String(getHeader(reqHeaders, 'j-e-c') || '').slice(0, 260)
+              + ' xrp=' + String(getHeader(reqHeaders, 'x-rp-client') || '').slice(0, 30)
+              + ' jdgs=' + String(getHeader(reqHeaders, 'jdgs') || '').slice(0, 20)
+              + ' refpkg=' + String(getHeader(reqHeaders, 'x-referer-package') || '').slice(0, 40)
+              + ' ph=' + String((ctx.cookie || {})['pin_hash'] || '').slice(0, 40)
+              + ' body=' + String(ctx.body || '').slice(0, 70);
+          })();
+      return [{
+        env: 'JD_H5ST_APPID', pin: '_', cron: 0, note: 'h5st appId探针', quiet: true,
+        build: function (old) {
+          const rows = String(old || '').split('\n').filter(function (x) { return x.trim(); });
+          /* 同一 appid 只留一条，避免同设备反复刷 */
+          const _key = appId ? ('appid=' + appId + ' ')
+            : ('noh5st ' + ua + ' fn=' + (paramOf(ctx.url, '', 'functionId') || '').slice(0, 40));
+          if (rows.some(function (r) { return r.indexOf(_key) >= 0; })) return null;
+          rows.unshift(line);
+          return rows.slice(0, 40).join('\n');
+        },
+      }];
+    } catch (e) { return []; }
+  })();
+
   /* ★ 2026-11-10 诊断（放在最前面，任何 early-return 之前都会写）：
      把 api.m.jd.com 上带的请求头名字记到 JD_HEADERS（只记名字，不含值）。
      有了它就能判断：是「规则没触发」还是「头里没有 eid/wg」。 */
@@ -829,15 +891,15 @@ function handleJd(ctx) {
   if (!pinOk) {
     /* 说清楚是「挡掉了」而不是「没抓到」，不然排查时一头雾水 */
     if (pin) log('jd | pin 被黑名单/格式挡掉：' + pin + '（京东测试账号会污染真实 pin）');
-    if (!wskey) return _probe.concat(_ckProbe);
+    if (!wskey) return _probe.concat(_ckProbe, _h5stProbe);
     /* 2026-11-26：京东特价版（以及新版 App）的 api.m.jd.com 只带 wskey + pin_hash，
        没有 pt_pin/pin。原逻辑在这里直接 return，wskey 永远写不进 JD_WSKEY。
        现在改成写「纯 wskey 行」，180 换 CK 时会从 genToken 的 pt_pin 反推账号。 */
     log('jd | 无 pin 只带 wskey（特价版）→ 写纯 wskey 行，交给 180 解析账号');
   }
-  if (!ptKey && !wskey) return _probe.concat(_ckProbe);
+  if (!ptKey && !wskey) return _probe.concat(_ckProbe, _h5stProbe);
 
-  const jobs = [].concat(_ckProbe);
+  const jobs = [].concat(_h5stProbe, _ckProbe);
   if (ptKey && pinOk) {
     jobs.push({
       env: 'JD_COOKIE', pin: pin, cron: CFG.cron.jdSync,
@@ -1455,17 +1517,21 @@ function main() {
         ? ('任务 ' + cronRes.id + (cronRes.ok ? ' 已触发' : ' 触发失败'))
         : '无需触发任务';
       log(plat.id + ' | done | ' + parts.join(' ｜ ') + ' | ' + cronText);
-      /* 2026-11-25：京东 App 的 pt_key 每次开屏都会换一把，照「值变了就提示」会变成天天刷屏。
-         现在只有「新账号」或「采到 JD_WSKEY」才立刻提示；其余 6 小时最多一条。 */
+      /* 2026-11-30 老大定：「京东抓 CK / jskey 提醒好多，减少一些」。
+         京东的 pt_key、jskey 每次开屏都轮换，按「值变了就提示」必然刷屏（v1.10 还给 JD_WSKEY 开了后门）。
+         现在：
+           · 默认（notify_ok 不写/写 0）—— 成功**全静默**，只有「首次出现的新账号」弹一条；
+           · &notify_ok=1 —— 同一平台 12 小时最多一条（想偶尔看一眼时用）；
+           · &notify_ok=2 —— 旧行为，每次都弹（排障才用）。
+         失败通知不受影响，仍是同一错误 30 分钟一条。 */
       const isNewAcct = real.some(function (a) { return a.isNew; });
-      const isKeyCap = real.some(function (a) { return a.env === 'JD_WSKEY'; });
       const lastNt = Number(prefGet('nt_' + plat.id, 0));
-      /* 1.10：成功通知默认静音（notify_ok=0）。要恢复 6 小时一条，配置里加 &notify_ok=1 */
       const NOTIFY_OK = String(ARG.notify_ok || '0');
-      const throttled = (NOTIFY_OK === '0' && !isNewAcct)
-        || (!isNewAcct && !isKeyCap && (NOW - lastNt < 6 * 3600 * 1000));
+      const quietMs = NOTIFY_OK === '2' ? 0
+        : (NOTIFY_OK === '1' ? 12 * 3600 * 1000 : Infinity);
+      const throttled = !isNewAcct && (NOW - lastNt < quietMs);
       if (throttled) {
-        log(plat.id + ' | done-silent | 已在 ' + Math.round((NOW - lastNt) / 60000) + ' 分钟前提示过，这次不弹');
+        log(plat.id + ' | done-silent | 成功通知已静音（notify_ok=' + NOTIFY_OK + '），这次不弹');
       } else {
         prefSet('nt_' + plat.id, String(NOW));
         notify('已采集 · ' + plat.name + ' ✅', parts.join('、') + '，' + cronText,
