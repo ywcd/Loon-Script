@@ -1,7 +1,8 @@
 /**
  * loon-harvest.js —— Loon 凭证采集器（手机 App → 青龙）
  * ============================================================
- * v1.12 ｜ 2026-11-30 ｜ 凭据走 Loon argument，文件本身可公开
+ * v1.13 ｜ 2026-12-02 ｜ 凭据走 Loon argument，文件本身可公开
+ *      1.13：加「评价接口探针」→ 把 App 待评价页的 functionId/appid 记进 JD_EVAL_DBG（给 171 App 引擎找接口用）。
  *      1.12：默认不再触发 180（wskey→CK 换不出来，白跑还发 ❌）；要恢复配置加 &cron_jdconvert=180。
  *            172（补指纹）照旧触发。
  *      1.11：成功通知默认全静默（只报新账号）；notify_ok=1 → 同一平台 12h 一条、=2 → 每次都弹。
@@ -886,6 +887,47 @@ function handleJd(ctx) {
     } catch (e) { return []; }
   })();
 
+
+  /* ★ 2026-12-02 评价接口探针（为「App 票能不能自动评价」取证）
+     京东 App 的「待评价」列表接口换了 functionId/appid，猜不出来 —— 让手机抓一次：
+     只记录与评价相关（functionId 或 URL/body 里含 comment/eval）的请求，
+     每条含 functionId / appid / client / body 前 220 字（订单号等长数字已打码），最多留 6 条。 */
+  const _evalProbe = (function () {
+    try {
+      const h = String(ctx.host || '');
+      if (!/(^|\.)jd\.com$/i.test(h)) return [];
+      const url = String(ctx.url || '');
+      const body = String(ctx.body || '');
+      const fn = paramOf(url, body, 'functionId') || paramOf(url, body, 'function_id');
+      const appid = paramOf(url, body, 'appid') || paramOf(url, body, 'appId') || '';
+      const client = paramOf(url, body, 'client') || '';
+      const hay = (String(fn || '') + ' ' + url + ' ' + body).toLowerCase();
+      if (!/comment|sendeval|evaluate|评价/.test(hay)) return [];
+      const d = new Date(NOW + 8 * 3600 * 1000);
+      const p2 = function (n) { return (n < 10 ? '0' : '') + n; };
+      const stamp = p2(d.getUTCHours()) + ':' + p2(d.getUTCMinutes()) + ':' + p2(d.getUTCSeconds());
+      const mask = function (v) {
+        return String(v || '')
+          .replace(/\d{5,}/g, 'N')
+          .slice(0, 220);
+      };
+      const line = (stamp + ' ' + h + ' fn=' + (fn || '-') + ' appid=' + (appid || '-')
+        + ' client=' + (client || '-') + ' body=' + mask(body)).slice(0, 300);
+      return [{
+        env: 'JD_EVAL_DBG', pin: '_', cron: 0, note: '评价探针', quiet: true,
+        build: function (old) {
+          const rows = String(old || '').split('\n')
+            .map(function (x) { return x.trim(); })
+            .filter(function (x) { return /^[0-9]{2}:[0-9]{2}:[0-9]{2}\s/.test(x) && x !== line; });
+          rows.unshift(line);
+          const out = rows.slice(0, 6).join('\n');
+          if (out === String(old || '').trim()) return null;
+          return out;
+        },
+      }];
+    } catch (e) { return []; }
+  })();
+
   const ck = ctx.cookie;
   /* 2026-11-25：京东新版 Cookie 里账号名可能只叫 `pin`（blackhole/perf 这类域名就是），
      pt_pin 是老的。两个都认，否则抓到 wskey 也会因为「没有 pin」被判无效。 */
@@ -896,13 +938,13 @@ function handleJd(ctx) {
   if (!pinOk) {
     /* 说清楚是「挡掉了」而不是「没抓到」，不然排查时一头雾水 */
     if (pin) log('jd | pin 被黑名单/格式挡掉：' + pin + '（京东测试账号会污染真实 pin）');
-    if (!wskey) return _probe.concat(_ckProbe, _h5stProbe);
+    if (!wskey) return _probe.concat(_ckProbe, _h5stProbe, _evalProbe);
     /* 2026-11-26：京东特价版（以及新版 App）的 api.m.jd.com 只带 wskey + pin_hash，
        没有 pt_pin/pin。原逻辑在这里直接 return，wskey 永远写不进 JD_WSKEY。
        现在改成写「纯 wskey 行」，180 换 CK 时会从 genToken 的 pt_pin 反推账号。 */
     log('jd | 无 pin 只带 wskey（特价版）→ 写纯 wskey 行，交给 180 解析账号');
   }
-  if (!ptKey && !wskey) return _probe.concat(_ckProbe, _h5stProbe);
+  if (!ptKey && !wskey) return _probe.concat(_ckProbe, _h5stProbe, _evalProbe);
 
   const jobs = [].concat(_h5stProbe, _ckProbe);
   if (ptKey && pinOk) {
