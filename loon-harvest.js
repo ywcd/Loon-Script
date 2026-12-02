@@ -1,7 +1,9 @@
 /**
  * loon-harvest.js —— Loon 凭证采集器（手机 App → 青龙）
  * ============================================================
- * v1.14 ｜ 2026-12-02 ｜ 凭据走 Loon argument，文件本身可公开
+ * v1.15 ｜ 2026-12-02 ｜ 凭据走 Loon argument，文件本身可公开
+ *      1.15：接口探针再放宽 —— **所有 *.jd.com** 上带 functionId（或命中 client.action / /api）的请求都记，
+ *            最多 12 条；仍静默、仍打码。上一版只认 api/sh 两个域，评价页若走别的子域照样抓不到。
  *      1.14：评价探针放宽 —— api.m.jd.com / sh.jd.com 上**任何带 functionId 的请求**都记（最多 10 条），
  *            不再要求 URL/body 里出现 comment 字样（上一版因此一条没抓到）。
  *      1.13：加「评价接口探针」→ 把 App 待评价页的 functionId/appid 记进 JD_EVAL_DBG（给 171 App 引擎找接口用）。
@@ -897,21 +899,25 @@ function handleJd(ctx) {
   const _evalProbe = (function () {
     try {
       const h = String(ctx.host || '');
-      if (!/^(api|sh)\.m?\.?jd\.com$|^(api|sh)\.jd\.com$/i.test(h)) return [];
+      if (!/(^|\.)jd\.com$/i.test(h)) return [];
       const url = String(ctx.url || '');
       const body = String(ctx.body || '');
-      const fn = paramOf(url, body, 'functionId') || paramOf(url, body, 'function_id');
-      if (!fn) return [];
+      let fn = paramOf(url, body, 'functionId') || paramOf(url, body, 'function_id') || '';
+      if (!fn) {
+        const m = /functionId["'\s:=]+([A-Za-z0-9_]+)/i.exec(body) || /functionId["'\s:=]+([A-Za-z0-9_]+)/i.exec(url);
+        if (m) fn = m[1];
+      }
+      const isApi = /client\.action|\/api(\?|$|\/)/i.test(url);
+      if (!fn && !isApi) return [];
       const appid = paramOf(url, body, 'appid') || paramOf(url, body, 'appId') || '';
       const client = paramOf(url, body, 'client') || '';
       const d = new Date(NOW + 8 * 3600 * 1000);
       const p2 = function (n) { return (n < 10 ? '0' : '') + n; };
       const stamp = p2(d.getUTCHours()) + ':' + p2(d.getUTCMinutes()) + ':' + p2(d.getUTCSeconds());
-      const mask = function (v) {
-        return String(v || '').replace(/\d{5,}/g, 'N').slice(0, 200);
-      };
-      const line = (stamp + ' ' + h + ' fn=' + fn + ' appid=' + (appid || '-')
-        + ' client=' + (client || '-') + ' body=' + mask(body)).slice(0, 280);
+      const path = url.replace(/^https?:\/\/[^/]+/i, '').split('?')[0].slice(0, 40);
+      const mask = function (v) { return String(v || '').replace(/\d{5,}/g, 'N').slice(0, 170); };
+      const line = (stamp + ' ' + h + path + ' fn=' + (fn || '-') + ' appid=' + (appid || '-')
+        + ' client=' + (client || '-') + ' body=' + mask(body)).slice(0, 300);
       return [{
         env: 'JD_EVAL_DBG', pin: '_', cron: 0, note: '接口探针', quiet: true,
         build: function (old) {
@@ -919,7 +925,7 @@ function handleJd(ctx) {
             .map(function (x) { return x.trim(); })
             .filter(function (x) { return /^[0-9]{2}:[0-9]{2}:[0-9]{2}\s/.test(x) && x !== line; });
           rows.unshift(line);
-          const out = rows.slice(0, 10).join('\n');
+          const out = rows.slice(0, 12).join('\n');
           if (out === String(old || '').trim()) return null;
           return out;
         },
