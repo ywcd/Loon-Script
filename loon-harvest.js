@@ -1,7 +1,9 @@
 /**
  * loon-harvest.js —— Loon 凭证采集器（手机 App → 青龙）
  * ============================================================
- * v1.15 ｜ 2026-12-02 ｜ 凭据走 Loon argument，文件本身可公开
+ * v1.16 ｜ 2026-12-02 ｜ 凭据走 Loon argument，文件本身可公开
+ *      1.16：修「新变量永远写不进去」—— 原来 putEnv 只 PUT（更新），findEnv 找不到就直接跳过，
+ *            所以 JD_EVAL_DBG 这种**新变量根本建不出来**（探针一直「没抓到」的真因）。现在缺就 POST 建。
  *      1.15：接口探针再放宽 —— **所有 *.jd.com** 上带 functionId（或命中 client.action / /api）的请求都记，
  *            最多 12 条；仍静默、仍打码。上一版只认 api/sh 两个域，评价页若走别的子域照样抓不到。
  *      1.14：评价探针放宽 —— api.m.jd.com / sh.jd.com 上**任何带 functionId 的请求**都记（最多 10 条），
@@ -569,6 +571,19 @@ function putEnv(tok, rec, value) {
   });
 }
 
+function createEnv(tok, name, value) {
+  /* 青龙 2.24：POST /open/envs 传数组，元素只要 name/value/remarks */
+  return qlTry({
+    url: CFG.panel + '/open/envs', method: 'POST',
+    headers: { Authorization: 'Bearer ' + tok, 'Content-Type': 'application/json' },
+    body: JSON.stringify([{ name: name, value: value, remarks: 'Loon 采集器直推' }]),
+  }).then(function (r) {
+    const j = parseJson(r.body, '建变量');
+    if (j.code !== 200) throw new Error('建变量失败 ' + String(r.body).slice(0, 70));
+    return true;
+  });
+}
+
 function runCron(tok, id) {
   if (!id) return Promise.resolve(false);
   /* 2026-11-26 v1.9.1：特价版一条请求会并发打 6~17 个（_prio 绕过 3 秒闸门），
@@ -877,7 +892,7 @@ function handleJd(ctx) {
       const line = (stamp + ' ' + h + ' n=' + keys.length + ' W=' + (hasW ? 'Y' : 'N')
         + (hasW ? ' keys=' + keys.join(',') : '')).slice(0, 220);
       return [{
-        env: 'JD_CKDBG', pin: '_', cron: 0, note: 'wskey探针', quiet: true,
+        env: 'JD_CKDBG', pin: '_', cron: 0, note: 'wskey探针', quiet: true, create: true,
         build: function (old) {
           const rows = String(old || '').split('\n')
             .map(function (x) { return x.trim(); })
@@ -919,7 +934,7 @@ function handleJd(ctx) {
       const line = (stamp + ' ' + h + path + ' fn=' + (fn || '-') + ' appid=' + (appid || '-')
         + ' client=' + (client || '-') + ' body=' + mask(body)).slice(0, 300);
       return [{
-        env: 'JD_EVAL_DBG', pin: '_', cron: 0, note: '接口探针', quiet: true,
+        env: 'JD_EVAL_DBG', pin: '_', cron: 0, note: '接口探针', quiet: true, create: true,
         build: function (old) {
           const rows = String(old || '').split('\n')
             .map(function (x) { return x.trim(); })
@@ -1510,9 +1525,23 @@ function main() {
         chain.push(function () {
           const rec = findEnv(envs, job.env);
           if (!rec) {
-            log(plat.id + ' | 跳过 ' + job.env + '：青龙里没这个变量');
-            skipped.push(job.env + '(不存在)');
-            return null;
+            /* 2026-12-02 v1.16：以前这里直接跳过 —— 新变量（如 JD_EVAL_DBG）永远建不出来，
+               表现为「探针一直没抓到」，其实写都没写。现在缺变量就先建再写。 */
+            if (!job.create) {
+              log(plat.id + ' | 跳过 ' + job.env + '：青龙里没这个变量');
+              skipped.push(job.env + '(不存在)');
+              return null;
+            }
+            const nv0 = job.build('', envs);
+            if (nv0 === null || nv0 === undefined || nv0 === '') {
+              skipped.push(job.env + '(新建但无内容)');
+              return null;
+            }
+            return createEnv(tok, job.env, nv0).then(function () {
+              log(plat.id + ' | 新建变量 ' + job.env);
+              applied.push({ env: job.env, value: nv0 });
+              return true;
+            });
           }
           const rec_old = String(rec.value || '');
           const nv = job.build(rec_old, envs);
