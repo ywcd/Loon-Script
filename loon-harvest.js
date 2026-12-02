@@ -1,7 +1,9 @@
 /**
  * loon-harvest.js —— Loon 凭证采集器（手机 App → 青龙）
  * ============================================================
- * v1.13 ｜ 2026-12-02 ｜ 凭据走 Loon argument，文件本身可公开
+ * v1.14 ｜ 2026-12-02 ｜ 凭据走 Loon argument，文件本身可公开
+ *      1.14：评价探针放宽 —— api.m.jd.com / sh.jd.com 上**任何带 functionId 的请求**都记（最多 10 条），
+ *            不再要求 URL/body 里出现 comment 字样（上一版因此一条没抓到）。
  *      1.13：加「评价接口探针」→ 把 App 待评价页的 functionId/appid 记进 JD_EVAL_DBG（给 171 App 引擎找接口用）。
  *      1.12：默认不再触发 180（wskey→CK 换不出来，白跑还发 ❌）；要恢复配置加 &cron_jdconvert=180。
  *            172（补指纹）照旧触发。
@@ -161,7 +163,7 @@ const NOW = Date.now();
  * 不一致只提醒，不阻断采集（旧配置多半还能用）。
  * 提醒 6 小时内只发一次，免得每次开 App 都弹。
  * ============================================================ */
-const CFG_VER = 6;
+const CFG_VER = 7;
 function checkCfgVersion() {
   const got = parseInt(ARG.cfgv || ARG.CFGV || '0', 10) || 0;
   if (got >= CFG_VER) return;
@@ -895,32 +897,29 @@ function handleJd(ctx) {
   const _evalProbe = (function () {
     try {
       const h = String(ctx.host || '');
-      if (!/(^|\.)jd\.com$/i.test(h)) return [];
+      if (!/^(api|sh)\.m?\.?jd\.com$|^(api|sh)\.jd\.com$/i.test(h)) return [];
       const url = String(ctx.url || '');
       const body = String(ctx.body || '');
       const fn = paramOf(url, body, 'functionId') || paramOf(url, body, 'function_id');
+      if (!fn) return [];
       const appid = paramOf(url, body, 'appid') || paramOf(url, body, 'appId') || '';
       const client = paramOf(url, body, 'client') || '';
-      const hay = (String(fn || '') + ' ' + url + ' ' + body).toLowerCase();
-      if (!/comment|sendeval|evaluate|评价/.test(hay)) return [];
       const d = new Date(NOW + 8 * 3600 * 1000);
       const p2 = function (n) { return (n < 10 ? '0' : '') + n; };
       const stamp = p2(d.getUTCHours()) + ':' + p2(d.getUTCMinutes()) + ':' + p2(d.getUTCSeconds());
       const mask = function (v) {
-        return String(v || '')
-          .replace(/\d{5,}/g, 'N')
-          .slice(0, 220);
+        return String(v || '').replace(/\d{5,}/g, 'N').slice(0, 200);
       };
-      const line = (stamp + ' ' + h + ' fn=' + (fn || '-') + ' appid=' + (appid || '-')
-        + ' client=' + (client || '-') + ' body=' + mask(body)).slice(0, 300);
+      const line = (stamp + ' ' + h + ' fn=' + fn + ' appid=' + (appid || '-')
+        + ' client=' + (client || '-') + ' body=' + mask(body)).slice(0, 280);
       return [{
-        env: 'JD_EVAL_DBG', pin: '_', cron: 0, note: '评价探针', quiet: true,
+        env: 'JD_EVAL_DBG', pin: '_', cron: 0, note: '接口探针', quiet: true,
         build: function (old) {
           const rows = String(old || '').split('\n')
             .map(function (x) { return x.trim(); })
             .filter(function (x) { return /^[0-9]{2}:[0-9]{2}:[0-9]{2}\s/.test(x) && x !== line; });
           rows.unshift(line);
-          const out = rows.slice(0, 6).join('\n');
+          const out = rows.slice(0, 10).join('\n');
           if (out === String(old || '').trim()) return null;
           return out;
         },
