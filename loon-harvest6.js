@@ -1,7 +1,11 @@
 /**
  * loon-harvest.js —— Loon 凭证采集器（手机 App → 青龙）
  * ============================================================
- * v1.13 ｜ 2026-12-04 ｜ 凭据走 Loon argument，文件本身可公开
+ * v1.13.1 ｜ 2026-12-04 ｜ 凭据走 Loon argument，文件本身可公开
+ *      1.13.1：中文 pin 放行（%E9%9B%B6… 这种百分号编码昵称，原来被 validPin 整号挡掉）；
+ *              冷却改「按签名分槽」（A→B→A 交替不再把 A 的冷却冲掉）；
+ *              顺手修了冷却签名把诊断探针算进去（探针会自我节流，导致同一请求第二次
+ *              sig 就变，冷却从未命中过 —— 实测 A→A 也放行）。
  *      1.13：借鉴京东 QX 抓包套件的「全文扫描」——设备指纹/定位字段不只在 header 和 URL，
  *            POST 表单、JSON body、Referer 深链里也有；现在 URL+Referer+body 一起扫
  *            （key=value 与 "key":"value" 两种形态），header 仍优先。
@@ -116,7 +120,7 @@ function currentSsid() {
 }
 
 const CFG = {
-  version: 'harvest-1.13',
+  version: 'harvest-1.13.1',
 
   /* 青龙面板 —— 手机要和服务器同一局域网（京东 Mesh 后面也能通，走 NAT） */
   panel: ARG.panel || ARG.PANEL || '',
@@ -254,8 +258,15 @@ const PIN_BLACKLIST = /routertest|^unit|^test|^demo$|^null$|^undefined$|^jd_test
 
 function validPin(p) {
   if (!p) return false;
-  if (PIN_BLACKLIST.test(p)) return false;
-  return /^[A-Za-z0-9_\-@.]{3,64}$/.test(p);
+  /* ★ 2026-12-04 v1.13.1（借鉴 QX 套件）：京东允许自定义中文昵称，
+     cookie 里是 %E9%9B%B6... 这种百分号编码；原来只认 ASCII，整号被静默挡掉。
+     这里解码后再校验，但仍按**原始形态**存储（不改变下游 172 读到的 pin）。 */
+  const t = String(jdSafeDecode(p)).trim();
+  if (!t) return false;
+  if (PIN_BLACKLIST.test(t)) return false;
+  if (t.length > 64) return false;
+  if (/^[A-Za-z0-9_\-@.]+$/.test(t)) return true;              /* 常规 ASCII pin */
+  return /^[\u4e00-\u9fa5A-Za-z0-9_\-@.·]{2,64}$/u.test(t);    /* 中文/混合昵称 */
 }
 
 function log(msg) { console.log('[采集] ' + CFG.version + ' | ' + msg); }
@@ -1482,10 +1493,16 @@ function main() {
     return;
   }
 
-  /* 冷却：同一平台同一身份 30 分钟内不重复写 */
-  const ckKey = 'cool_' + plat.id;
-  const coolKey = prefGet(ckKey, '');
-  const coolTs = Number(prefGet(ckKey + '_ts', 0));
+  /* 冷却：同一平台同一身份 30 分钟内不重复写。
+     ★ 2026-12-04 v1.13.1（借鉴 QX 的 perPin 冷却）：原来只存「最后一个 sig」，
+     A→B→A 交替时 A 的记录会被 B 冲掉，等于没冷却。现在存一张小表（最多 20 条），
+     每个 sig 各自计时；老的单槽键 cool_<plat> 不再读，残留无害。 */
+  const ckKey = 'coolmap_' + plat.id;
+  let cmap = {};
+  try { cmap = JSON.parse(prefGet(ckKey, '{}') || '{}') || {}; } catch (e) { cmap = {}; }
+  Object.keys(cmap).forEach(function (k) {
+    if (NOW - Number(cmap[k] || 0) >= CFG.pushCooldown) delete cmap[k];
+  });
   /* sig 不能只写 env+pin —— 那样「同一个号换了新票」也会被 30 分钟冷却挡住，
      扫码刚拿到的新 pt_key 反而写不进去。把**本次请求的输入**一起算进指纹：
      cookie + x-umt + token 头 + body。输入一变 sig 就变，冷却自然放行；
@@ -1496,11 +1513,13 @@ function main() {
     getHeader(reqHeaders, 'token') + '|' +
     ctx.body
   );
-  const sig = plat.id + '|' + fp + '|' + jobs.map(function (j) {
-    return j.env + ':' + j.pin;
-  }).join(',');
-  if (coolKey === sig && NOW - coolTs < CFG.pushCooldown) {
-    log(plat.id + ' | skip-cool | 剩 ' + Math.ceil((CFG.pushCooldown - (NOW - coolTs)) / 60000) + ' 分钟');
+  /* ★ 2026-12-04 v1.13.1：诊断探针（JD_CKDBG/JD_HEADERS/JD_H5ST_APPID，job.quiet）
+     自己会按域名/时间节流，**不是每次都出现** —— 把它们算进 sig，同一个请求第二次
+     sig 就变了，冷却形同虚设（实测 A→A 也放行）。现在只用真凭证 job 生成 sig。 */
+  const sig = plat.id + '|' + fp + '|' + jobs.filter(function (j) { return !j.quiet; })
+    .map(function (j) { return j.env + ':' + j.pin; }).join(',');
+  if (cmap[sig]) {
+    log(plat.id + ' | skip-cool | 剩 ' + Math.ceil((CFG.pushCooldown - (NOW - cmap[sig])) / 60000) + ' 分钟');
     finish();
     return;
   }
@@ -1576,8 +1595,15 @@ function main() {
             throw new Error('回读校验失败：' + a.env);
           }
         });
-        prefSet(ckKey, sig);
-        prefSet(ckKey + '_ts', NOW);
+        cmap[sig] = NOW;
+        (function () {
+          const ks = Object.keys(cmap);
+          if (ks.length <= 20) return;
+          ks.sort(function (a, b) { return Number(cmap[a] || 0) - Number(cmap[b] || 0); })
+            .slice(0, ks.length - 20)
+            .forEach(function (k) { delete cmap[k]; });
+        })();
+        prefSet(ckKey, JSON.stringify(cmap));
         return true;
       });
     })
