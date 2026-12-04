@@ -1,7 +1,11 @@
 /**
  * loon-harvest.js —— Loon 凭证采集器（手机 App → 青龙）
  * ============================================================
- * v1.12 ｜ 2026-11-30 ｜ 凭据走 Loon argument，文件本身可公开
+ * v1.13 ｜ 2026-12-04 ｜ 凭据走 Loon argument，文件本身可公开
+ *      1.13：借鉴京东 QX 抓包套件的「全文扫描」——设备指纹/定位字段不只在 header 和 URL，
+ *            POST 表单、JSON body、Referer 深链里也有；现在 URL+Referer+body 一起扫
+ *            （key=value 与 "key":"value" 两种形态），header 仍优先。
+ *            新增 eid/wg 形态校验，挡住 base64/乱码当 token 写进 JD_DEVICE。
  *      1.12：默认不再触发 180（wskey→CK 换不出来，白跑还发 ❌）；要恢复配置加 &cron_jdconvert=180。
  *            172（补指纹）照旧触发。
  *      1.11：成功通知默认全静默（只报新账号）；notify_ok=1 → 同一平台 12h 一条、=2 → 每次都弹。
@@ -112,7 +116,7 @@ function currentSsid() {
 }
 
 const CFG = {
-  version: 'harvest-1.12',
+  version: 'harvest-1.13',
 
   /* 青龙面板 —— 手机要和服务器同一局域网（京东 Mesh 后面也能通，走 NAT） */
   panel: ARG.panel || ARG.PANEL || '',
@@ -974,13 +978,65 @@ function handleJd(ctx) {
     });
     return out;
   })(ctx.url);
+
+  /* ★ 2026-12-04 v1.13（借鉴京东 QX 抓包套件的「全文扫描」）：
+     京东把设备/定位字段埋在四个地方，而且版本一换就搬家 ——
+     请求头、URL 查询串、POST 表单/JSON body、Referer 里的深链。
+     只读前两处会漏（wg-sdk-token 尤其常只在 body），这里再扫后两处。
+     只认白名单键，避免把页面里的 brand/model 之类无关字段当成设备。 */
+  const _scanKeys = ['uuid', 'openudid', 'aid', 'd_brand', 'd_model', 'osversion', 'os_version',
+    'build', 'appbuild', 'screen', 'clientversion', 'client_version', 'partner',
+    'networktype', 'network_type', 'platform', 'lang', 'eid_token', 'x-api-eid-token',
+    'eidtoken', 'wg-sdk-token', 'wg_sdk_token', 'wgsdktoken', 'unionid', 'area', 'lng', 'lat',
+    'gps_area', 'un_area', 'lbsArea', 'longitude', 'latitude'];
+  const _scanText = String(ctx.url || '') + '\n'
+    + String(getHeader(reqHeaders, 'referer') || '') + '\n'
+    + String(getHeader(reqHeaders, 'x-referer') || '') + '\n'
+    + String(ctx.body || '');
+  const _alias = {
+    'x-api-eid-token': 'eid_token', 'eid-token': 'eid_token', 'eidtoken': 'eid_token',
+    'wg_sdk_token': 'wg-sdk-token', 'wgsdktoken': 'wg-sdk-token',
+    'd-brand': 'd_brand', 'dbrand': 'd_brand',
+    'd-model': 'd_model', 'dmodel': 'd_model',
+    'os-version': 'os_version', 'osversion': 'os_version',
+    'client-version': 'client_version', 'clientversion': 'client_version',
+    'appbuild': 'build'
+  };
+  const _scan = (function (text, keys) {
+    const out = {};
+    const K = '(' + keys.map(function (k) { return k.replace(/-/g, '\\-'); }).join('|') + ')';
+    const put = function (k, v) {
+      const kk = _alias[String(k).toLowerCase()] || String(k).toLowerCase();
+      if (out[kk] !== undefined) return;
+      let d = String(v || '');
+      try { d = decodeURIComponent(d); } catch (e) {}
+      out[kk] = d;
+    };
+    const s = String(text || '');
+    if (!s) return out;
+    let m;
+    const re1 = new RegExp('(?:^|[?&;,\\{\\s])' + K + '=([^&;"\\}\\s]{1,400})', 'gi');
+    while ((m = re1.exec(s)) !== null) {
+      if (!m[2]) continue;
+      /* 逗号要保留（d_model=iPhone15,3 这类机型名带逗号），
+         但后面若已经是「另一个 key=」就切掉，避免把 a=1,b=2 整段吞了。 */
+      put(m[1], m[2].replace(/,[A-Za-z_][\w.\-]{0,30}=.*$/, '').replace(/,$/, ''));
+    }
+    const re2 = new RegExp('"' + K + '"\\s*:\\s*"([^"]{1,400})"', 'gi');
+    while ((m = re2.exec(s)) !== null) { if (m[2]) put(m[1], m[2]); }
+    return out;
+  })(_scanText, _scanKeys);
+
   const _d = function () {
     for (let i = 0; i < arguments.length; i++) {
       const k = arguments[i];
       const hv = _h(k);
       if (hv) return hv;
-      const qv = _q[k.toLowerCase()];
+      const qv = _q[String(k).toLowerCase()];
       if (qv) return qv;
+      const sk = _alias[String(k).toLowerCase()] || String(k).toLowerCase();
+      const sv = _scan[sk];
+      if (sv) return sv;
     }
     return '';
   };
@@ -1048,6 +1104,20 @@ function handleJd(ctx) {
     const _mv = /jdapp;[^;]*;\s*([0-9][0-9.]*)/.exec(_ua) || /appVersion\/([0-9.]+)/.exec(_ua);
     if (_mv) dev[8] = _mv[1];
   }
+  /* ★ 2026-12-04 v1.13：eid / wg 形态校验（借鉴 QX 套件）。
+     全文扫描会把 body 里形似的串也捞出来，先过一道形态闸：
+     必须 jdd 开头、长度 ≥40，否则一律当没抓到，避免把乱码写进 JD_DEVICE
+     让 JDOOK 拿着假指纹去撞风控。 */
+  const _looksTok = function (v) { return /^jdd[A-Za-z0-9_\-]{40,390}$/.test(String(v || '')); };
+  if (dev[2] && !_looksTok(dev[2])) {
+    log('jd | eid 形态不像京东 token，丢弃：' + String(dev[2]).slice(0, 16) + '…');
+    dev[2] = '';
+  }
+  if (dev[3] && !_looksTok(dev[3])) {
+    log('jd | wg 形态不像京东 token，丢弃：' + String(dev[3]).slice(0, 16) + '…');
+    dev[3] = '';
+  }
+
   /* ★ 2026-11-10 实测：京东的 x-api-eid-token 与 wg-sdk-token 都是 jdd01 开头、
      长度 116，抓包里往往只有前者。JDOOK 那套硬要 wg，实测拿 eid 顶上去它能接受
      （任务真的跑起来了）。所以 wg 缺失时用 eid 兜底。 */
