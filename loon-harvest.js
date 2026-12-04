@@ -1,7 +1,9 @@
 /**
  * loon-harvest.js —— Loon 凭证采集器（手机 App → 青龙）
  * ============================================================
- * v1.13.1 ｜ 2026-12-04 ｜ 凭据走 Loon argument，文件本身可公开
+ * v1.13.2 ｜ 2026-12-04 ｜ 凭据走 Loon argument，文件本身可公开
+ *      1.13.2：CFG_VER 6 → 7，与配置 cfgv=7 对齐（v33/v34 改过域名清单，当时漏了 +1；
+ *              附143 定过「cfgv 必须 == CFG_VER，不是越大越好」）。逻辑无改动。
  *      1.13.1：中文 pin 放行（%E9%9B%B6… 这种百分号编码昵称，原来被 validPin 整号挡掉）；
  *              冷却改「按签名分槽」（A→B→A 交替不再把 A 的冷却冲掉）；
  *              顺手修了冷却签名把诊断探针算进去（探针会自我节流，导致同一请求第二次
@@ -120,7 +122,7 @@ function currentSsid() {
 }
 
 const CFG = {
-  version: 'harvest-1.13.1',
+  version: 'harvest-1.13.2',
 
   /* 青龙面板 —— 手机要和服务器同一局域网（京东 Mesh 后面也能通，走 NAT） */
   panel: ARG.panel || ARG.PANEL || '',
@@ -168,7 +170,7 @@ const NOW = Date.now();
  * 不一致只提醒，不阻断采集（旧配置多半还能用）。
  * 提醒 6 小时内只发一次，免得每次开 App 都弹。
  * ============================================================ */
-const CFG_VER = 6;
+const CFG_VER = 7;
 function checkCfgVersion() {
   const got = parseInt(ARG.cfgv || ARG.CFGV || '0', 10) || 0;
   if (got >= CFG_VER) return;
