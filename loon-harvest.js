@@ -1,7 +1,11 @@
 /**
  * loon-harvest.js —— Loon 凭证采集器（手机 App → 青龙）
  * ============================================================
- * v1.13.4 ｜ 2026-12-08 ｜ 凭据走 Loon argument，文件本身可公开
+ * v1.14.0 ｜ 2026-12-09 ｜ 凭据走 Loon argument，文件本身可公开
+ *      1.14.0：新增网页版京东登录态 thor → WEBJD_COOKIE。
+ *              提交评价接口只认网页 thor，手机 App 的 pt_key 用不了
+ *              （JDOOK jd_pingjia.py 明确要求 WEBJD_COOKIE）。
+ *              配置需同步加 www.jd.com / passport.jd.com 到 MITM（cfgv 8）。
  *      1.13.4：修 pin 配对配不上 → 新 jskey 写不进 JD_WSKEY
  *              根因：keys 首位是 unionwsws（设备指纹，同一台手机两个号完全相同）
  *                    → 命中 2 个 → 整轮 return '' → upsertWskeyLine 走无 pin 分支丢数据。
@@ -927,6 +931,10 @@ function handleJd(ctx) {
   const pin = ck['pt_pin'] || ck['pin'] || '';
   const ptKey = ck['pt_key'] || ck['light_key'] || '';
   const wskey = ck['wskey'] || '';
+  /* ★ 2026-12-09：网页版京东（www.jd.com）登录态的 thor —— 提交评价接口只认它，
+     手机 App 的 pt_key 用不了（JDOOK 的 jd_pingjia.py 明确要求 WEBJD_COOKIE）。
+     thor 只在网页域出现，长度约 40~120，抓到了就单独写一个变量。 */
+  const thor = ck['thor'] || '';
   const pinOk = validPin(pin);
   if (!pinOk) {
     /* 说清楚是「挡掉了」而不是「没抓到」，不然排查时一头雾水 */
@@ -940,6 +948,20 @@ function handleJd(ctx) {
   if (!ptKey && !wskey) return _probe.concat(_ckProbe, _h5stProbe);
 
   const jobs = [].concat(_h5stProbe, _ckProbe);
+  /* ★ thor 单独写 WEBJD_COOKIE（格式 pin#完整Cookie），供网页版接口用 */
+  if (thor && thor.length >= 30 && pinOk) {
+    jobs.push({
+      env: 'WEBJD_COOKIE', pin: pin, cron: 0, note: 'thor',
+      build: function (old) {
+        const rows = splitLines(old);
+        let hit = null;
+        for (let i = 0; i < rows.length; i++) if (rows[i].pin === pin) { hit = rows[i]; break; }
+        const merged = hit ? mergeCookie(hit.cookie, ck) : serializeCookie(ck);
+        return upsertRow(old, pin, merged);
+      },
+    });
+    log('jd | 抓到网页 thor → 写 WEBJD_COOKIE（' + pin + '）');
+  }
   if (ptKey && pinOk) {
     jobs.push({
       env: 'JD_COOKIE', pin: pin, cron: CFG.cron.jdSync,
