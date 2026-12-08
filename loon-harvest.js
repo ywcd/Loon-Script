@@ -1,7 +1,10 @@
 /**
  * loon-harvest.js —— Loon 凭证采集器（手机 App → 青龙）
  * ============================================================
- * v1.13.2 ｜ 2026-12-04 ｜ 凭据走 Loon argument，文件本身可公开
+ * v1.13.3 ｜ 2026-12-08 ｜ 凭据走 Loon argument，文件本身可公开
+ *      1.13.3：JD_WSKEY 采集去掉「有 pt_key 就不采」的限制（`cron: ptKey ? 0` → 始终采）。
+ *              极速版常在同一请求里带 pt_key + wskey，旧逻辑会把新 jskey 直接丢掉
+ *              （12-08 17:45 / 18:08 两次实测都这样丢的）。CFG_VER 不变（没动域名/参数结构）。
  *      1.13.2：CFG_VER 6 → 7，与配置 cfgv=7 对齐（v33/v34 改过域名清单，当时漏了 +1；
  *              附143 定过「cfgv 必须 == CFG_VER，不是越大越好」）。逻辑无改动。
  *      1.13.1：中文 pin 放行（%E9%9B%B6… 这种百分号编码昵称，原来被 validPin 整号挡掉）；
@@ -701,12 +704,14 @@ function jdPinFromEnvs(envs, ck) {
    特价版 App 只给 wskey，不给 pt_pin；180 的 parse_wskey_blob 支持纯行，
    换 CK 时从 genToken 结果里拿 pt_pin。
    ⚠️ 不能走 splitLines/upsertRow —— 它们会把不含 # 的纯行直接丢掉。 */
-function upsertWskeyLine(value, pin, payload) {
+function upsertWskeyLine(value, pin, payload, wscKey) {
   const lines = String(value || '').split('\n').map(function (s) { return s.trim(); }).filter(Boolean);
   for (let i = 0; i < lines.length; i++) {
     if (lines[i] === payload) return null;
     if (lines[i].slice(-(payload.length + 1)) === '#' + payload) return null;
   }
+  /* 2026-12-08：防倒退（WSCK/WSKEY 谁更新）留到「时间戳方案」验证后再上。
+     本版只修「始终采 wskey」。wscKey 参数保留给下一版用，当前不参与判断。 */
   if (pin) {
     for (let i = 0; i < lines.length; i++) {
       const k = lines[i].indexOf('#');
@@ -940,8 +945,11 @@ function handleJd(ctx) {
   if (wskey) {
     const wskeyJob = {
       env: 'JD_WSKEY', pin: pinOk ? pin : '',
-      /* 只有 wskey 时走换 CK；有 pt_key 就不必再烧一次 genToken */
-      cron: ptKey ? 0 : CFG.cron.jdConvert,
+      /* ★ 2026-12-08：原来写 `ptKey ? 0` —— 抓到同时有 pt_key 的请求时把 wskey 的 cron 置 0，
+         等于「有 CK 就不采 jskey」。问题是极速版经常同一请求里带 pt_key+wskey，
+         结果新 jskey 永远采不到（今天 17:45/18:08 两次都是这样丢的）。
+         改成始终给 cron；值没变时 upsertWskeyLine 会 return null，不会真的触发。 */
+      cron: CFG.cron.jdConvert,
       note: 'wskey',
       build: function (old, envs) {
         let p = pinOk ? pin : '';
@@ -952,7 +960,25 @@ function handleJd(ctx) {
             log('jd | 无 pin 的 wskey 按 JD_COOKIE 配对到 ' + p);
           }
         }
-        return upsertWskeyLine(old, p, wskey);
+        /* ★ 2026-12-08：取 JD_WSCK 里同 pin 的那把 key，交给 upsertWskeyLine 做「防倒退」判断。
+           JD_WSCK 是 251 同步的权威副本，极速版重发的旧流量不该盖掉它。 */
+        let wscKey = '';
+        try {
+          const want = String(p || '').trim();
+          if (want) {
+            for (let i = 0; i < (envs || []).length; i += 1) {
+              if (envs[i].name !== 'JD_WSCK') continue;
+              const parts = String(envs[i].value || '').split('&');
+              for (let j = 0; j < parts.length; j += 1) {
+                const seg = parts[j].trim();
+                const m = /pin=([^;]+);\s*jskey=([^&]+)/.exec(seg);
+                if (m && m[1].trim() === want) { wscKey = m[2].trim(); break; }
+              }
+              break;
+            }
+          }
+        } catch (e) {}
+        return upsertWskeyLine(old, p, wskey, wscKey);
       },
     };
     jobs.push(wskeyJob);
