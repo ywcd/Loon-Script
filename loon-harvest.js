@@ -1,7 +1,12 @@
 /**
  * loon-harvest.js —— Loon 凭证采集器（手机 App → 青龙）
  * ============================================================
- * v1.13.3 ｜ 2026-12-08 ｜ 凭据走 Loon argument，文件本身可公开
+ * v1.13.4 ｜ 2026-12-08 ｜ 凭据走 Loon argument，文件本身可公开
+ *      1.13.4：修 pin 配对配不上 → 新 jskey 写不进 JD_WSKEY
+ *              根因：keys 首位是 unionwsws（设备指纹，同一台手机两个号完全相同）
+ *                    → 命中 2 个 → 整轮 return '' → upsertWskeyLine 走无 pin 分支丢数据。
+ *              改为 ['pt_pin','pwdt_id','mba_muid','uuid','unionwsws']，唯一性强的优先；
+ *              命中多个时打日志继续试下一个键，不再整轮放弃。
  *      1.13.3：JD_WSKEY 采集去掉「有 pt_key 就不采」的限制（`cron: ptKey ? 0` → 始终采）。
  *              极速版常在同一请求里带 pt_key + wskey，旧逻辑会把新 jskey 直接丢掉
  *              （12-08 17:45 / 18:08 两次实测都这样丢的）。CFG_VER 不变（没动域名/参数结构）。
@@ -676,7 +681,11 @@ function jdPinFromEnvs(envs, ck) {
   if (!rec) return '';
   const rows = splitLines(rec.value);
   if (!rows.length) return '';
-  const keys = ['unionwsws', 'pwdt_id', 'mba_muid', 'uuid'];
+  /* 2026-12-08 修：原来是 ['unionwsws','pwdt_id',...]，而 unionwsws 是设备指纹
+     （同一台手机两个号**完全相同**）→ 命中 2 个 → 整轮配不上 pin → 新 jskey 写不进去。
+     实测：pwdt_id / pt_pin / mba_muid 都是 2 个唯一值，unionwsws 只有 1 个。
+     所以把唯一性强的排前面，设备指纹降到最后兜底。 */
+  const keys = ['pt_pin', 'pwdt_id', 'mba_muid', 'uuid', 'unionwsws'];
   for (let k = 0; k < keys.length; k += 1) {
     const name = keys[k];
     const want = ck[name];
@@ -687,6 +696,10 @@ function jdPinFromEnvs(envs, ck) {
       if (m && m[1].trim() === String(want).trim()) hits.push(rows[i].pin);
     }
     if (hits.length === 1) return hits[0];
+    /* 2026-12-08：命中 0 个或 >1 个都只 log，不 return —— 继续试下一个键。
+       两个号的 unionwsws 相同（同一台手机），会命中 2 个而被跳过；
+       但 pwdt_id 是唯一的，应该继续往下试。 */
+    log('jd | pin 配对：' + name + ' 命中 ' + hits.length + ' 个' + (hits.length ? '（' + hits.join(',') + '）' : '') + '，试下一个键');
   }
   const hash = ck['pin_hash'];
   if (hash) {
