@@ -1,7 +1,9 @@
 /**
  * loon-harvest.js —— Loon 凭证采集器（手机 App → 青龙）
  * ============================================================
- * v1.14.2 ｜ 2026-12-09 ｜ 凭据走 Loon argument，文件本身可公开
+ * v1.14.3 ｜ 2026-12-09 ｜ 凭据走 Loon argument，文件本身可公开
+ *      1.14.3：修版本号标注——`CFG.version` 常量原来写死为 harvest-1.13.2，
+ *              导致日志永远显示旧版本号（12-09 排查被误导一次）。现改由 FILE_VER 单点维护。
  *      1.14.2：网页域（www/passport.jd.com）加诊断日志——打印实际键名与 thor 长度，
  *              用来定位 thor 未写入 WEBJD_COOKIE 的原因。采集逻辑未变。
  *      1.14.1：网页域（www/passport.jd.com）隔离——只写 WEBJD_COOKIE，
@@ -137,8 +139,11 @@ function currentSsid() {
   } catch (e) { return ''; }
 }
 
+/* ★ 2026-12-09：版本常量改成从文件头常量同步，避免「头写 1.14.2、日志打 1.13.2」的误会。
+   以后只改上面 FILE_VER 一处即可。 */
+const FILE_VER = '1.14.3';
 const CFG = {
-  version: 'harvest-1.13.2',
+  version: 'harvest-' + FILE_VER,
 
   /* 青龙面板 —— 手机要和服务器同一局域网（京东 Mesh 后面也能通，走 NAT） */
   panel: ARG.panel || ARG.PANEL || '',
