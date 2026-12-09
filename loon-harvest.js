@@ -1,7 +1,9 @@
 /**
  * loon-harvest.js —— Loon 凭证采集器（手机 App → 青龙）
  * ============================================================
- * v1.14.3 ｜ 2026-12-09 ｜ 凭据走 Loon argument，文件本身可公开
+ * v1.14.4 ｜ 2026-12-09 ｜ 凭据走 Loon argument，文件本身可公开
+ *      1.14.4：网页域（www/passport）在 JD_CKDBG 里也记录键名（原来只在带 wskey 时记），
+ *              用来判断 thor 抓不到是「Cookie 被截断」还是「请求本来就不带 thor」。
  *      1.14.3：修版本号标注——`CFG.version` 常量原来写死为 harvest-1.13.2，
  *              导致日志永远显示旧版本号（12-09 排查被误导一次）。现改由 FILE_VER 单点维护。
  *      1.14.2：网页域（www/passport.jd.com）加诊断日志——打印实际键名与 thor 长度，
@@ -141,7 +143,7 @@ function currentSsid() {
 
 /* ★ 2026-12-09：版本常量改成从文件头常量同步，避免「头写 1.14.2、日志打 1.13.2」的误会。
    以后只改上面 FILE_VER 一处即可。 */
-const FILE_VER = '1.14.3';
+const FILE_VER = '1.14.4';
 const CFG = {
   version: 'harvest-' + FILE_VER,
 
@@ -917,8 +919,12 @@ function handleJd(ctx) {
       const p2 = function (n) { return (n < 10 ? '0' : '') + n; };
       const stamp = p2(d.getUTCHours()) + ':' + p2(d.getUTCMinutes()) + ':' + p2(d.getUTCSeconds());
       /* 只留最近 6 条，最新在最上面 —— 一眼能看出京东到底在哪些子域上带哪些键 */
+      /* ★ 2026-12-09：网页域（www/passport）也记键名 —— 排查 thor 为什么抓不到时，
+         只有 n=21 看不出到底是哪 21 个键，无从判断是「被截断」还是「本来就不带 thor」。 */
+      const isWebProbe = /^(www|passport)\.jd\.com$/i.test(h);
+      const showKeys = hasW || isWebProbe;
       const line = (stamp + ' ' + h + ' n=' + keys.length + ' W=' + (hasW ? 'Y' : 'N')
-        + (hasW ? ' keys=' + keys.join(',') : '')).slice(0, 220);
+        + (showKeys ? ' keys=' + keys.join(',') : '')).slice(0, 400);
       return [{
         env: 'JD_CKDBG', pin: '_', cron: 0, note: 'wskey探针', quiet: true,
         build: function (old) {
