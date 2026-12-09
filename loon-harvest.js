@@ -1,7 +1,9 @@
 /**
  * loon-harvest.js —— Loon 凭证采集器（手机 App → 青龙）
  * ============================================================
- * v1.14.1 ｜ 2026-12-09 ｜ 凭据走 Loon argument，文件本身可公开
+ * v1.14.2 ｜ 2026-12-09 ｜ 凭据走 Loon argument，文件本身可公开
+ *      1.14.2：网页域（www/passport.jd.com）加诊断日志——打印实际键名与 thor 长度，
+ *              用来定位 thor 未写入 WEBJD_COOKIE 的原因。采集逻辑未变。
  *      1.14.1：网页域（www/passport.jd.com）隔离——只写 WEBJD_COOKIE，
  *              不再把网页版 pt_key 写进 JD_COOKIE（今天实测它会冲掉手机 App 的 app_open 票）。
  *      1.14.0：新增网页版京东登录态 thor → WEBJD_COOKIE。
@@ -934,7 +936,14 @@ function handleJd(ctx) {
      所以网页域只写 WEBJD_COOKIE，绝不碰 JD_COOKIE / JD_WSKEY。 */
   const _h0 = String(ctx.host || '').toLowerCase();
   const isWebJd = /^(www|passport)\.jd\.com$/.test(_h0) || _h0 === 'jd.com';
-  if (isWebJd) log('jd | 网页域 ' + _h0 + ' → 只写 WEBJD_COOKIE，不动 JD_COOKIE');
+  if (isWebJd) {
+    /* 2026-12-09 诊断：网页域到底带了哪些键、thor/pin 判定落到哪一步 */
+    const _ks = Object.keys(ck).map(function (k) { return String(k).toLowerCase(); }).join(',');
+    log('jd | 网页域 ' + _h0 + ' keys=' + _ks);
+    log('jd | 网页域判定 thor.len=' + (ck['thor'] ? String(ck['thor']).length : 0)
+      + ' pin=' + (ck['pt_pin'] || ck['pin'] || '(无)')
+      + ' → 写入条件 ' + ((ck['thor'] && String(ck['thor']).length >= 30) ? 'thor✓' : 'thor✗'));
+  }
   /* 2026-11-25：京东新版 Cookie 里账号名可能只叫 `pin`（blackhole/perf 这类域名就是），
      pt_pin 是老的。两个都认，否则抓到 wskey 也会因为「没有 pin」被判无效。 */
   const pin = ck['pt_pin'] || ck['pin'] || '';
