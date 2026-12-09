@@ -1,7 +1,9 @@
 /**
  * loon-harvest.js —— Loon 凭证采集器（手机 App → 青龙）
  * ============================================================
- * v1.14.0 ｜ 2026-12-09 ｜ 凭据走 Loon argument，文件本身可公开
+ * v1.14.1 ｜ 2026-12-09 ｜ 凭据走 Loon argument，文件本身可公开
+ *      1.14.1：网页域（www/passport.jd.com）隔离——只写 WEBJD_COOKIE，
+ *              不再把网页版 pt_key 写进 JD_COOKIE（今天实测它会冲掉手机 App 的 app_open 票）。
  *      1.14.0：新增网页版京东登录态 thor → WEBJD_COOKIE。
  *              提交评价接口只认网页 thor，手机 App 的 pt_key 用不了
  *              （JDOOK jd_pingjia.py 明确要求 WEBJD_COOKIE）。
@@ -926,6 +928,13 @@ function handleJd(ctx) {
   })();
 
   const ck = ctx.cookie;
+  /* ★ 2026-12-09：区分「网页域」与「App 域」。
+     www.jd.com / passport.jd.com 是浏览器登录产生的票（thor / pt_key 都是网页版），
+     如果也写进 JD_COOKIE，会把手机 App 的 app_open 票冲掉（今天实测踩到）。
+     所以网页域只写 WEBJD_COOKIE，绝不碰 JD_COOKIE / JD_WSKEY。 */
+  const _h0 = String(ctx.host || '').toLowerCase();
+  const isWebJd = /^(www|passport)\.jd\.com$/.test(_h0) || _h0 === 'jd.com';
+  if (isWebJd) log('jd | 网页域 ' + _h0 + ' → 只写 WEBJD_COOKIE，不动 JD_COOKIE');
   /* 2026-11-25：京东新版 Cookie 里账号名可能只叫 `pin`（blackhole/perf 这类域名就是），
      pt_pin 是老的。两个都认，否则抓到 wskey 也会因为「没有 pin」被判无效。 */
   const pin = ck['pt_pin'] || ck['pin'] || '';
@@ -949,7 +958,7 @@ function handleJd(ctx) {
 
   const jobs = [].concat(_h5stProbe, _ckProbe);
   /* ★ thor 单独写 WEBJD_COOKIE（格式 pin#完整Cookie），供网页版接口用 */
-  if (thor && thor.length >= 30 && pinOk) {
+  if (thor && thor.length >= 30 && pinOk && isWebJd) {
     jobs.push({
       env: 'WEBJD_COOKIE', pin: pin, cron: 0, note: 'thor',
       build: function (old) {
@@ -962,7 +971,7 @@ function handleJd(ctx) {
     });
     log('jd | 抓到网页 thor → 写 WEBJD_COOKIE（' + pin + '）');
   }
-  if (ptKey && pinOk) {
+  if (ptKey && pinOk && !isWebJd) {
     jobs.push({
       env: 'JD_COOKIE', pin: pin, cron: CFG.cron.jdSync,
       note: 'cookie',
@@ -977,7 +986,7 @@ function handleJd(ctx) {
   } else if (ptKey) {
     log('jd | 有 pt_key 但没有 pin，无法按键合并 JD_COOKIE，跳过这一轮（等带 pin 的请求）');
   }
-  if (wskey) {
+  if (wskey && !isWebJd) {
     const wskeyJob = {
       env: 'JD_WSKEY', pin: pinOk ? pin : '',
       /* ★ 2026-12-08：原来写 `ptKey ? 0` —— 抓到同时有 pt_key 的请求时把 wskey 的 cron 置 0，
