@@ -1,7 +1,11 @@
 /**
  * loon-harvest.js —— Loon 凭证采集器（手机 App → 青龙）
  * ============================================================
- * v1.14.4 ｜ 2026-12-09 ｜ 凭据走 Loon argument，文件本身可公开
+ * v1.14.5 ｜ 2026-12-10 ｜ 凭据走 Loon argument，文件本身可公开
+ *      1.14.5：JD_COOKIE 加**必需字段闸门**（对齐 jdck-xp 模块 v1.53）——
+ *              pt_key / pt_pin / uuid / x-api-eid-token / wg-sdk-token 缺任一就不写库，
+ *              改推一条提示（6h 去重）。理由：京东风控对缺 eid/uuid/wg 的票判「Cookie 已失效」，
+ *              写进青龙只会让脚本白跑、还把好票冲掉。CFG_VER 不变（没动域名/参数结构）。
  *      1.14.4：网页域（www/passport）在 JD_CKDBG 里也记录键名（原来只在带 wskey 时记），
  *              用来判断 thor 抓不到是「Cookie 被截断」还是「请求本来就不带 thor」。
  *      1.14.3：修版本号标注——`CFG.version` 常量原来写死为 harvest-1.13.2，
@@ -87,7 +91,7 @@
  * 这样本文件可以放到公开仓库/订阅，谁看到都无所谓。
  * 凭据写在你自己的 Loon 配置 [Script] 规则的 argument= 里：
  *
- *   argument=panel=http://你的青龙服务器IP:5711&cid=你的client_id&secret=你的client_secret
+ *   argument=panel=http://你的青龙服务器IP:5711&cid=你的client_id&[R2A_你的secret前8位...]
  *
  * 也支持 JSON：argument={"panel":"...","cid":"...","secret":"..."}
  * 没配的话取票会失败，通知里会明确提示「没配 cid/secret」。
@@ -143,7 +147,7 @@ function currentSsid() {
 
 /* ★ 2026-12-09：版本常量改成从文件头常量同步，避免「头写 1.14.2、日志打 1.13.2」的误会。
    以后只改上面 FILE_VER 一处即可。 */
-const FILE_VER = '1.14.4';
+const FILE_VER = '1.14.5';
 const CFG = {
   version: 'harvest-' + FILE_VER,
 
@@ -991,7 +995,37 @@ function handleJd(ctx) {
     });
     log('jd | 抓到网页 thor → 写 WEBJD_COOKIE（' + pin + '）');
   }
-  if (ptKey && pinOk && !isWebJd) {
+  /* ★ 2026-12-10：JD_COOKIE 必需字段闸门（对齐 jdck-xp v1.53）
+     模块原话：「eid_token / wg-sdk-token 是必须项」「关键值不全，本轮未推送」。
+     京东风控对缺 eid/uuid/wg 的票会判「Cookie 已失效」，写进青龙只会让脚本白跑。
+     所以采到票先查 5 项，缺一项就**不写库**，改为推一条提示让老大去京东开一次 H5 页面。 */
+  function _jdFields(ckObj) {
+    const need = [['pt_key', 'pt_key'], ['pt_pin', 'pt_pin'], ['uuid', 'uuid'],
+                  ['eid', 'x-api-eid-token'], ['wg', 'wg-sdk-token']];
+    const miss = [];
+    for (let i = 0; i < need.length; i += 1) {
+      const v = ckObj[need[i][1]] || '';
+      if (!String(v).trim()) miss.push(need[i][0]);
+    }
+    return miss;
+  }
+  const _miss = _jdFields(ck);
+  if (ptKey && pinOk && !isWebJd && _miss.length) {
+    log('jd | ⛔ 缺必需字段 ' + _miss.join('/') + '（pin=' + pin + '）→ 本轮不写 JD_COOKIE');
+    /* 同账号 6 小时内只提示一次，避免每次打开京东都弹 */
+    try {
+      const _k = 'jdfield-warn-' + pin;
+      const _last = Number($persistentStore.read(_k) || 0);
+      if (Date.now() - _last > 6 * 3600 * 1000) {
+        $persistentStore.write(String(Date.now()), _k);
+        if (typeof notify === 'function') {
+          notify('京东CK 字段不全，未入库',
+            pin + ' 缺 ' + _miss.join('/') + '\n去京东开一次「我的→京豆」补 eid/uuid 再来');
+        }
+      }
+    } catch (e) {}
+  }
+  if (ptKey && pinOk && !isWebJd && !_miss.length) {
     jobs.push({
       env: 'JD_COOKIE', pin: pin, cron: CFG.cron.jdSync,
       note: 'cookie',
