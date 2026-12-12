@@ -1,7 +1,9 @@
 /**
  * loon-harvest.js —— Loon 凭证采集器（手机 App → 青龙）
  * ============================================================
- * v1.14.9 ｜ 2026-12-12 ｜ 凭据走 Loon argument，文件本身可公开
+ * v1.15.0 ｜ 2026-12-12 ｜ 凭据走 Loon argument，文件本身可公开
+ *      1.15.0：闸门后移 —— 原来「缺字段就不 push job」，build() 里的 JD_DEVICE
+ *              回填永远跑不到（死循环）。现在缺字段照常 push，build 里回填后重新过闸。
  *      1.14.9：JD_COOKIE 闸门支持从 JD_DEVICE 回查补 uuid/eid/wg ——
  *              京东 App 把票和设备指纹拆在不同请求，单请求永远凑不齐 4 项。
  *      1.14.8：JD_CKDBG 探针升级 —— 带 pt_key 的请求无条件记录（不再被 30 分钟节流
@@ -160,7 +162,7 @@ function currentSsid() {
 
 /* ★ 2026-12-09：版本常量改成从文件头常量同步，避免「头写 1.14.2、日志打 1.13.2」的误会。
    以后只改上面 FILE_VER 一处即可。 */
-const FILE_VER = '1.14.9';
+const FILE_VER = '1.15.0';
 const CFG = {
   version: 'harvest-' + FILE_VER,
 
@@ -1023,6 +1025,12 @@ function handleJd(ctx) {
             + ' eid=' + ((_fill.eid && 'Y') || 'N')
             + ' wg=' + ((_fill.wg && 'Y') || 'N') + '）');
         }
+        /* 回填后再过一遍闸门；仍不齐就不写 */
+        const _still = _jdFields(_ck);
+        if (_still.length) {
+          log('jd | ⛔ 补齐后仍缺 ' + _still.join('/') + '（pin=' + pin + '）→ 本轮不写 JD_COOKIE');
+          return null;
+        }
         const merged = hit ? mergeCookie(hit.cookie, _ck) : serializeCookie(_ck);
         return upsertRow(old, pin, merged);
       },
@@ -1090,7 +1098,11 @@ function handleJd(ctx) {
       }
     } catch (e) {}
   }
-  if (ptKey && pinOk && !isWebJd && !_miss.length) {
+  /* ★ 2026-12-12 v1.15.0：闸门后移。
+     原来「缺字段 → 不 push job」，导致 build() 里的 JD_DEVICE 回填永远跑不到
+     （build 只有在 job 被 push 后才调用）——死循环：缺就不写，不写就没法补。
+     现在缺字段也照常 push，在 build 里回填后重新过闸；补不齐再 return null。 */
+  if (ptKey && pinOk && !isWebJd) {
     jobs.push({
       env: 'JD_COOKIE', pin: pin, cron: CFG.cron.jdSync,
       note: 'cookie',
