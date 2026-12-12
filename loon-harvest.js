@@ -1,12 +1,18 @@
 /**
  * loon-harvest.js —— Loon 凭证采集器（手机 App → 青龙）
  * ============================================================
- * v1.15.1 ｜ 2026-12-13 ｜ 凭据走 Loon argument，文件本身可公开
- *      1.15.1：**设备字段池拼接**（老大定：「某个包抓到的 CK 可能不在一起，自动拼接组合」）——
- *              京东一次开屏几十个请求，pt_key / uuid / x-api-eid-token / d_model 分散在不同包里。
- *              现在每次抓到的设备类字段落进按 pin 索引的本地池，写 JD_COOKIE / WEBJD_COOKIE
- *              时按池子补齐缺口（会话类字段只由带票请求刷新）；
- *              同时新增 LOON_JDDEV 变量（只记「有/缺 哪些字段名」，不含值），方便判断票齐不齐。
+ * v1.15.2 ｜ 2026-12-13 ｜ 凭据走 Loon argument，文件本身可公开
+ *      1.15.2：**撤回 JD_DEVICE → 票 的硬回填** —— 12-13 实测 JD_DEVICE 里 2 号的 eid
+ *              与 1 号一字不差（假 eid），回填只会把假指纹写进票。现在设备值只认「包里实抓到」的，
+ *              存进按 uuid 的池子；JD_DEVICE 只用来认「这台机是哪个 uuid」。
+ *              闸门放宽：App 票只要求 pt_key + pt_pin + uuid（缺 eid 照常入库，日志注明）。
+ *      1.15.1：**设备字段池**（老大定：「某个包抓到的 CK 可能不在一起，自动拼接组合」）——
+ *              一次开屏几十个请求，pt_key / uuid / eid / d_model 分散在不同包里；
+ *              现在落进「按本机 uuid」的本地池，写 JD_COOKIE / WEBJD_COOKIE 时补齐缺口，
+ *              并新增 LOON_JDDEV 变量（只列「有/缺」字段名，不含值）。
+ *              ⚠ 池子里的字段只要求「完整」，不要求「来自同一个包」——
+ *                uuid 是设备绑定、d_brand/d_model/os 本来就来自同一台机；
+ *                跨手机拼会在服务端「设备指纹对不上」被识别，所以只在同一台手机上拼。
  *      1.15.0：闸门后移 —— 原来「缺字段就不 push job」，build() 里的 JD_DEVICE
  *              回填永远跑不到（死循环）。现在缺字段照常 push，build 里回填后重新过闸。
  *      1.14.9：JD_COOKIE 闸门支持从 JD_DEVICE 回查补 uuid/eid/wg ——
@@ -789,65 +795,85 @@ function upsertWskeyLine(value, pin, payload, wscKey) {
  * 丢了京东盾立刻拦。所以绝不能整串覆盖。
  */
 /* ============================================================
- * 设备/指纹字段池（2026-12-13 老大定：「某个包抓到的 CK 可能不在一起，自动拼接组合」）
+ * 设备字段池（2026-12-13：「某个包抓到的 CK 可能不在一起，自动拼接组合」）
  *
- * 现象：京东 App 一次开屏几十个请求，pt_key 在 A 请求、uuid 在 B 请求、
- *       x-api-eid-token 在 C 请求、d_model 在 D 请求 —— 任何单条请求都凑不齐，
- *       但合并起来就是一张完整的票。
- * 做法：把每次抓到的设备类字段落进一个按 pin 索引的小池子（LOON_JDDEV），
- *       写 JD_COOKIE / WEBJD_COOKIE 时按池子补齐缺口。
- * 分两类（和脚本侧 ck_fill 的口径一致）：
- *   DEV_SESSION —— 跟「这张票的会话」绑定，只有带 pt_key 的请求才能刷新
- *                  （eid 会随登录态变，不能让一条没票的请求把好值冲掉）
- *   DEV_STABLE  —— 单设备指纹，谁抓到都能更新
- * UA/build/clientVersion 只从本请求头里取（那是「这个请求是谁发的」），不入池。
+ * 只收「和这张票同生共死」的字段（DEV_KEYS），而且**按 uuid 归一**：
+ *   · 本请求带 uuid → 写进 pool[uuid]
+ *   · 本请求没带 uuid → 从 JD_DEVICE / 已有行里按 pin 找出这台机的 uuid 再写
+ *   · uuid 换过手机（老 uuid 和新 uuid 不一致）→ 老 uuid 那一格整体作废
+ * 这样既能把「A 包的 pt_key」和「B 包的 uuid/eid」拼起来，
+ * 又不会把两台手机的指纹拼成一张票（那会被服务端判设备异常）。
+ * eid / sdtoken / mba_muid 这类**会话字段**只有本请求带 pt_key 时才刷新，
+ * 免得一条没票的请求把好值冲掉。
  * ============================================================ */
-const LOON_JDDEV = 'LOON_JDDEV';
+const DEV_STABLE = ['uuid', 'd_brand', 'd_model', 'os_version', 'build', 'client_version', 'screen'];
 const DEV_SESSION = ['x-api-eid-token', 'wg-sdk-token', '3AB9D23F7A4B3C9B', '3AB9D23F7A4B3CSS',
-  'sdtoken', 'thor', 'pinId', 'mba_muid', 'shshshfpa', 'shshfpb', 'shshshfpx', 'unpl'];
-const DEV_STABLE = ['uuid', 'openudid', 'd_brand', 'd_model', 'os_version', 'build',
-  'client_version', 'screen', 'partner', 'network_type', 'lang'];
+  'sdtoken', 'mba_muid'];
 
-function readDevPool() {
+function devPoolRead() {
   try {
-    const raw = prefGet('jddev_pool', '{}');
-    const m = JSON.parse(raw || '{}');
+    const m = JSON.parse(prefGet('jddev_pool', '{}') || '{}');
     return (m && typeof m === 'object') ? m : {};
   } catch (e) { return {}; }
 }
-function writeDevPool(m) {
+function devPoolWrite(m) {
   try {
-    const out = {};
-    const keys = Object.keys(m).slice(0, 12);          /* 最多 12 个账号，防止撑爆偏好存储 */
-    keys.forEach(function (k) { out[k] = m[k]; });
-    prefSet('jddev_pool', JSON.stringify(out));
-    return true;
-  } catch (e) { return false; }
+    const ks = Object.keys(m);
+    if (ks.length > 6) {                       /* 最多 6 台设备，旧的先丢 */
+      ks.sort(function (a, b) { return (m[b]._at || 0) - (m[a]._at || 0); });
+      ks.slice(6).forEach(function (k) { delete m[k]; });
+    }
+    prefSet('jddev_pool', JSON.stringify(m));
+  } catch (e) {}
 }
-/* 把本请求看到的字段并进池子；返回池子里该 pin 的字段副本 */
-function devPoolMerge(pin, fields) {
-  const pool = readDevPool();
-  const cur = pool[pin] && typeof pool[pin] === 'object' ? pool[pin] : {};
-  const now = NOW;
-  [['session', DEV_SESSION, !!fields.__hasTicket], ['stable', DEV_STABLE, true]].forEach(function (grp) {
-    const bucket = grp[0], names = grp[1], allowed = grp[2];
-    if (!allowed) return;
-    names.forEach(function (k) {
-      const v = String(fields[k] || '').trim();
-      if (!v) return;
-      if (String(cur[k] || '') === v) return;
-      cur[k] = v;
-      cur['_' + bucket + '_at'] = now;
-    });
-  });
-  pool[pin] = cur;
-  writeDevPool(pool);
+function devPoolPut(uuid, fields, hasTicket) {
+  if (!uuid) return null;
+  const pool = devPoolRead();
+  const cur = (pool[uuid] && typeof pool[uuid] === 'object') ? pool[uuid] : {};
+  const put = function (k) {
+    const v = String(fields[k] || '').trim();
+    if (v && cur[k] !== v) { cur[k] = v; cur._at = NOW; }
+  };
+  DEV_STABLE.forEach(put);
+  if (hasTicket) DEV_SESSION.forEach(put);
+  cur.uuid = uuid;
+  pool[uuid] = cur;
+  devPoolWrite(pool);
   return cur;
 }
-function devPoolGet(pin) {
-  const pool = readDevPool();
-  const cur = pool[pin];
-  return (cur && typeof cur === 'object') ? cur : {};
+function devPoolDrop(uuid) {
+  if (!uuid) return;
+  const pool = devPoolRead();
+  if (pool[uuid]) { delete pool[uuid]; devPoolWrite(pool); }
+}
+function devPoolGet(uuid) {
+  const pool = devPoolRead();
+  return (pool[uuid] && typeof pool[uuid] === 'object') ? pool[uuid] : {};
+}
+
+/* 这台机是哪个 uuid：本请求 > 已有行 > JD_DEVICE。返回 '' 表示确定不了。 */
+function curUuid(ckObj, oldObj, devRec) {
+  return String((ckObj && ckObj['uuid']) || (oldObj && oldObj['uuid']) || (devRec && devRec.uuid) || '').trim();
+}
+
+/* 从 JD_DEVICE 里按 pin 取设备记录（格式见 handleJd 设备段注释） */
+function devByPin(envs, pin) {
+  try {
+    const raw = String((envs && (envs.JD_DEVICE || envs['JD_DEVICE'])) || '');
+    const lines = raw.split('\n');
+    for (let i = 0; i < lines.length; i++) {
+      const ln = lines[i].trim();
+      if (!ln) continue;
+      const f = ln.split('#');
+      let p0, dev;
+      if (f.length >= 11 && f[0] === f[1]) { p0 = f[0]; dev = f.slice(2); }
+      else if (f.length >= 10) { p0 = f[0]; dev = f.slice(1); }
+      else continue;
+      if (p0 !== pin) continue;
+      return { ua: dev[0] || '', uuid: dev[1] || '', eid: dev[2] || '', wg: dev[3] || '' };
+    }
+  } catch (e) {}
+  return null;
 }
 
 function mergeCookie(existing, incoming) {
@@ -1075,37 +1101,30 @@ function handleJd(ctx) {
         const rows = splitLines(old);
         let hit = null;
         for (let i = 0; i < rows.length; i++) if (rows[i].pin === pin) { hit = rows[i]; break; }
-        /* ★ 2026-12-12：京东 App 把票和设备指纹拆在不同请求里 ——
-           pt_key/pt_pin 在 A 请求，uuid/eid 在 B 请求，单请求永远凑不齐 4 项闸门。
-           这里按 pin 从 JD_DEVICE（本脚本自己存的）回查补齐。 */
-        const _fill = _devFromEnv(envs, pin);
+        /* ★ 2026-12-13：**只用「设备池里这台机的字段」补**。
+           2026-12-12 那版用 _devFromEnv 从 JD_DEVICE 硬回填 —— 一旦 JD_DEVICE
+           自己就是脏的（eid 假 / uuid 错位），脏值会被反复写进票。现在 JD_DEVICE
+           只用来「找这台机是哪台」，值一律以设备池（真抓到的）为准。 */
+        const _fill = devByPin(envs, pin);
         let _ck = ck;
-        if (_fill && (_fill.uuid || _fill.eid || _fill.wg)) {
-          _ck = {};
-          Object.keys(ck).forEach(function (k) { _ck[k] = ck[k]; });
-          if (!String(_ck['uuid'] || '').trim() && _fill.uuid) _ck['uuid'] = _fill.uuid;
-          if (!String(_ck['x-api-eid-token'] || '').trim() && _fill.eid) _ck['x-api-eid-token'] = _fill.eid;
-          if (!String(_ck['wg-sdk-token'] || '').trim() && _fill.wg) _ck['wg-sdk-token'] = _fill.wg;
-          if (!String(_ck['User-Agent'] || '').trim() && _fill.ua) _ck['User-Agent'] = _fill.ua;
-          log('jd | ↻ JD_COOKIE 从 JD_DEVICE 补齐设备字段 pin=' + pin
-            + '（uuid=' + ((_fill.uuid && 'Y') || 'N')
-            + ' eid=' + ((_fill.eid && 'Y') || 'N')
-            + ' wg=' + ((_fill.wg && 'Y') || 'N') + '）');
-        }
+        /* ★ 2026-12-13：网页票再按「本机 uuid」的设备池拼齐（thor 只在本请求里，别的字段可以拼） */
+        try {
+          const _old2 = hit ? parseCookie(hit.cookie) : {};
+          const _uuid2 = curUuid(ck, _old2, _fill);
+          if (_uuid2) devPoolPut(_uuid2, _seenDevFields, true);
+          const _pool2 = devPoolGet(_uuid2);
+          Object.keys(_pool2).forEach(function (k) {
+            if (k.charAt(0) === '_' || k === 'uuid') return;
+            if (!String(_ck[k] || '').trim() && String(_pool2[k] || '').trim()) _ck[k] = _pool2[k];
+          });
+          if (_uuid2 && !String(_ck['uuid'] || '').trim()) _ck['uuid'] = _uuid2;
+        } catch (e) {}
         /* 回填后再过一遍闸门；仍不齐就不写 */
         const _still = _jdFields(_ck);
         if (_still.length) {
           log('jd | ⛔ 补齐后仍缺 ' + _still.join('/') + '（pin=' + pin + '）→ 本轮不写 JD_COOKIE');
           return null;
         }
-        /* ★ 2026-12-13：网页票同样按设备池拼齐（thor 只在本请求里，别的字段可以拼） */
-        try {
-          const _pool = devPoolGet(pin);
-          Object.keys(_pool).forEach(function (k) {
-            if (k.charAt(0) === '_') return;
-            if (!String(_ck[k] || '').trim() && String(_pool[k] || '').trim()) _ck[k] = _pool[k];
-          });
-        } catch (e) {}
         const merged = hit ? mergeCookie(hit.cookie, _ck) : serializeCookie(_ck);
         return upsertRow(old, pin, merged);
       },
@@ -1145,12 +1164,17 @@ function handleJd(ctx) {
          没有它的账号照样能跑其它脚本，跑到这几条线时会打印「缺少 wg-sdk-token」
          并跳过该账号。」
        所以闸门只卡 pt_key / pt_pin / uuid / eid 四项；缺 wg 照常入库（记一条日志）。 */
-    const need = [['pt_key', 'pt_key'], ['pt_pin', 'pt_pin'], ['uuid', 'uuid'],
-                  ['eid', 'x-api-eid-token']];
+    /* 2026-12-13：闸门只挡「写进去会害人」的情况（缺票 / 缺 uuid）——
+       缺 eid 时服务端那几步会跳号，但票本身还能用；旧逻辑一刀切 return null，
+       那条请求里的 pt_key 就整个丢了（12-13 实测 2 号票就是这么没入库的）。 */
+    const need = [['pt_key', 'pt_key'], ['pt_pin', 'pt_pin'], ['uuid', 'uuid']];
     const miss = [];
     for (let i = 0; i < need.length; i += 1) {
       const v = ckObj[need[i][1]] || '';
       if (!String(v).trim()) miss.push(need[i][0]);
+    }
+    if (!String(ckObj['x-api-eid-token'] || '').trim() && !miss.length) {
+      log('jd | ⓘ 这条包没带 eid（uuid/票都在，照常入库，eid 缺的脚本会跳号）pin=' + pin);
     }
     if (!miss.length && !String(ckObj['wg-sdk-token'] || '').trim()) {
       log('jd | ⓘ 无 wg-sdk-token（仅 5 条线需要，其余任务照跑）pin=' + pin);
@@ -1181,27 +1205,39 @@ function handleJd(ctx) {
     jobs.push({
       env: 'JD_COOKIE', pin: pin, cron: CFG.cron.jdSync,
       note: 'cookie',
-      build: function (old) {
+      build: function (old, envs) {
         const rows = splitLines(old);
         let hit = null;
         for (let i = 0; i < rows.length; i++) if (rows[i].pin === pin) { hit = rows[i]; break; }
-        /* ★ 2026-12-13：先把这次请求并进池子，再按池子补齐缺口 ——
-           「某个包抓到的 CK 可能不在一起」，合并前在本地拼齐，写进去就是完整票。 */
-        const _pool = devPoolGet(pin);
-        const filled = {};
-        Object.keys(_pool).forEach(function (k) {
-          if (k.charAt(0) === '_') return;
-          if (!String(ck[k] || '').trim() && String(_pool[k] || '').trim()) {
-            filled[k] = _pool[k];
-          }
-        });
+        /* ★ 2026-12-13：先算这台机的 uuid（本请求 > 已有行 > JD_DEVICE），
+           再按 uuid 把池子里的设备字段补进这张票 —— 「包不在一起」也能拼齐。
+           本请求不带票但带了 uuid/eid 时，也在这一步入池。 */
         let _ck = ck;
-        if (Object.keys(filled).length) {
-          _ck = {};
-          Object.keys(ck).forEach(function (k) { _ck[k] = ck[k]; });
-          Object.keys(filled).forEach(function (k) { _ck[k] = filled[k]; });
-          log('jd | ⇆ JD_COOKIE 本包缺 ' + Object.keys(filled).join('/') + ' → 用设备池拼齐（pin=' + pin + '）');
-        }
+        try {
+          const _old = hit ? parseCookie(hit.cookie) : {};
+          const _uuid = curUuid(ck, _old, devByPin(envs, pin));
+          if (_uuid) {
+            devPoolPut(_uuid, _seenDevFields, !!ptKey);
+            /* 两台手机交替登录同一个号时，以「这张票带的 uuid」为准：
+               别的 uuid 那一格是旧设备，整格作废，不能再被拼进新票 */
+            const _poolNow = devPoolRead();
+            Object.keys(_poolNow).forEach(function (k) { if (k !== _uuid) delete _poolNow[k]; });
+            devPoolWrite(_poolNow);
+          }
+          const _pool = devPoolGet(_uuid);
+          const _filled = {};
+          Object.keys(_pool).forEach(function (k) {
+            if (k.charAt(0) === '_' || k === 'uuid') return;
+            if (!String(_ck[k] || '').trim() && String(_pool[k] || '').trim()) _filled[k] = _pool[k];
+          });
+          if (Object.keys(_filled).length) {
+            _ck = {};
+            Object.keys(ck).forEach(function (k) { _ck[k] = ck[k]; });
+            Object.keys(_filled).forEach(function (k) { _ck[k] = _filled[k]; });
+            log('jd | ⇆ 本包缺 ' + Object.keys(_filled).join('/') + ' → 按设备池补齐（uuid=' + _uuid.slice(0, 8) + '…）');
+          }
+          if (!String(_ck['uuid'] || '').trim() && _uuid) _ck['uuid'] = _uuid;
+        } catch (e) {}
         const merged = hit ? mergeCookie(hit.cookie, _ck) : serializeCookie(_ck);
         return upsertRow(old, pin, merged);
       },
@@ -1435,30 +1471,39 @@ function handleJd(ctx) {
      理由：撤回 eid→wg 兜底后真 wg 经常抓不到，若仍要求三项，
      JD_DEVICE 会永远写不进（uuid/eid 都白采了）。
      wg 的真假由 JD_COOKIE 那边的 _jdFields 5 项闸门把关，这里只负责存。 */
-  /* ★ 2026-12-13：本请求看到的设备类字段先并入池子（按 pin），
-     这样「pt_key 在这条包、uuid 在那条包」也能拼成一张完整的票。 */
-  const _seenDev = {
-    'uuid': String(dev[1] || ''),
-    'x-api-eid-token': String(dev[2] || ''),
-    'wg-sdk-token': String(dev[3] || ''),
-    'd_brand': String(dev[4] || ''),
-    'd_model': String(dev[5] || ''),
-    'os_version': String(dev[6] || ''),
-    'build': String(dev[7] || ''),
-    'client_version': String(dev[8] || ''),
-    'screen': _d('screen'),
-    'sdtoken': ck['sdtoken'] || '',
-    'thor': ck['thor'] || '',
-    'pinId': ck['pinId'] || '',
-    'mba_muid': ck['mba_muid'] || '',
-    'shshshfpa': ck['shshshfpa'] || '',
-  };
+  /* ★ 2026-12-13：设备字段池 —— 京东把「票」和「设备指纹」拆在不同包里，
+     A 包只有 pt_key、B 包只有 uuid/eid。这里把每个包实抓到的设备字段收起来，
+     写票时按 uuid 拼成一张完整票（详见 loon-harvest 顶部 1.15.1 说明）。
+     ⚠ 只取本包实值，不用 CFG.jdDev 兜底 —— 兜底值是配置里写死的，混进来等于造假指纹。 */
+  const _seenDevRaw = (function () {
+    const o = {
+      'uuid': String(dev[1] || ''),
+      'x-api-eid-token': String(dev[2] || ''),
+      'wg-sdk-token': String(dev[3] || ''),
+      'd_brand': String(dev[4] || ''),
+      'd_model': String(dev[5] || ''),
+      'os_version': String(dev[6] || ''),
+      'build': String(dev[7] || ''),
+      'client_version': String(dev[8] || ''),
+      'screen': _d('screen'),
+      'sdtoken': ck['sdtoken'] || '',
+      'mba_muid': ck['mba_muid'] || '',
+      '3AB9D23F7A4B3C9B': ck['3AB9D23F7A4B3C9B'] || '',
+      '3AB9D23F7A4B3CSS': ck['3AB9D23F7A4B3CSS'] || '',
+    };
+    return o;
+  })();
+  const _seenDevFields = _seenDevRaw;
   if (pinOk) {
-    _seenDev.__hasTicket = !!(ptKey || ck['thor']);
-    devPoolMerge(pin, _seenDev);
+    const _uuidSeen = String(_seenDevFields['uuid'] || '');
+    let _uuidUse = _uuidSeen;
+    /* 本请求没带 uuid 就不入池：handler 阶段拿不到 JD_DEVICE，
+       留到 build() 里（那时有 envs）按 pin 找回本机 uuid 再拼 */
+    if (_uuidUse) devPoolPut(_uuidUse, _seenDevFields, !!(ptKey || ck['thor']));
   }
 
-  const devOk = dev[1] && dev[2];
+  /* 2026-12-13：JD_DEVICE 只要抓到 uuid 就写（eid 可空，本来就是两包分开来的） */
+  const devOk = !!dev[1];
   if (devOk && pinOk) {
     /* ★ 2026-12-12 修：原来这里已经拼了 pin，joinLines() 又按 `pin + '#' + cookie` 加一次
        → JD_DEVICE 每行变成 `pin#pin#ua#...`，所有字段整体错位一位，
@@ -1475,19 +1520,22 @@ function handleJd(ctx) {
   }
 
   /* ③.5 LOON_JDDEV —— 设备字段池快照（2026-12-13）
-   * 只写「字段名=Y/N」，不写值：给排查用（「到底哪些字段抓到了」），
-   * 真正的值留在手机本地偏好里，由 build 时拼进票，不额外暴露在面板。
+   * 只写「有/缺 哪些字段名」，不含值：用来判断「票到底齐不齐」。
+   * 字段按本机 uuid 归一，所以两台手机不会互相污染。
    * cron 0：只记录，不触发下游任务。 */
   if (pinOk) {
     jobs.push({
       env: 'LOON_JDDEV', pin: pin, cron: 0, note: '设备池', quiet: true,
       build: function (old, envs) {
-        const pool = devPoolGet(pin);
-        const names = DEV_SESSION.concat(DEV_STABLE).concat(['User-Agent']);
-        const miss = names.filter(function (k) { return !String(pool[k] || '').trim() && k !== 'User-Agent'; });
-        const line = pin + '#有:' + names.filter(function (k) { return String(pool[k] || '').trim(); }).join(',')
-          + (miss.length ? '#缺:' + miss.join(',') : '#缺:无')
-          + '#更新:' + new Date(NOW + 8 * 3600 * 1000).toISOString().slice(5, 16).replace('T', ' ');
+        const _row = splitLines(old).find(function (r) { return r.pin === pin; });
+        const _u = curUuid(ck, _row ? parseCookie(_row.cookie) : {}, devByPin(envs, pin));
+        const pool = devPoolGet(_u);
+        const names = DEV_STABLE.concat(DEV_SESSION);
+        const have = names.filter(function (k) { return String(pool[k] || '').trim(); });
+        const miss = names.filter(function (k) { return !String(pool[k] || '').trim(); });
+        const line = pin + '#' + (_u ? 'dev=' + _u.slice(0, 8) : 'dev=?')
+          + '#有:' + (have.join(',') || '无')
+          + '#缺:' + (miss.join(',') || '无');
         const rows = String(old || '').split('\n').map(function (x) { return x.trim(); })
           .filter(function (x) { return x && x.split('#')[0] !== pin; });
         rows.unshift(line);
