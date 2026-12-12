@@ -1,7 +1,9 @@
 /**
  * loon-harvest.js —— Loon 凭证采集器（手机 App → 青龙）
  * ============================================================
- * v1.14.6 ｜ 2026-12-12 ｜ 凭据走 Loon argument，文件本身可公开
+ * v1.14.7 ｜ 2026-12-12 ｜ 凭据走 Loon argument，文件本身可公开
+ *      1.14.7：JD_COOKIE 闸门把 wg 降为**可选**（JDOOOK 官方：只有 5 条线需要
+ *              wg_token，其余脚本照跑）。原来卡 5 项导致缺 wg 的新票全被拦。
  *      1.14.6：JD_DEVICE 两处修（12-12 实测 JD_DEVICE 里 eid==wg 100% 相同）：
  *              ① 每行曾变成 `pin#pin#ua#…`——row 已拼 pin，joinLines 又拼一次，
  *                 导致所有字段整体后移一位、JD_COOKIE 拼进的是 pin 不是 UA；
@@ -153,7 +155,7 @@ function currentSsid() {
 
 /* ★ 2026-12-09：版本常量改成从文件头常量同步，避免「头写 1.14.2、日志打 1.13.2」的误会。
    以后只改上面 FILE_VER 一处即可。 */
-const FILE_VER = '1.14.6';
+const FILE_VER = '1.14.7';
 const CFG = {
   version: 'harvest-' + FILE_VER,
 
@@ -1006,12 +1008,21 @@ function handleJd(ctx) {
      京东风控对缺 eid/uuid/wg 的票会判「Cookie 已失效」，写进青龙只会让脚本白跑。
      所以采到票先查 5 项，缺一项就**不写库**，改为推一条提示让老大去京东开一次 H5 页面。 */
   function _jdFields(ckObj) {
+    /* ★ 2026-12-12：wg 降为可选。JDOOOK 官方 README 原文：
+       「按脚本才需要 wg_token……只有 task_wegame / jd_ttgjd / task_ap /
+         jd_yyy / task_finance / task_fish 这几条线会发这个字段。
+         没有它的账号照样能跑其它脚本，跑到这几条线时会打印「缺少 wg-sdk-token」
+         并跳过该账号。」
+       所以闸门只卡 pt_key / pt_pin / uuid / eid 四项；缺 wg 照常入库（记一条日志）。 */
     const need = [['pt_key', 'pt_key'], ['pt_pin', 'pt_pin'], ['uuid', 'uuid'],
-                  ['eid', 'x-api-eid-token'], ['wg', 'wg-sdk-token']];
+                  ['eid', 'x-api-eid-token']];
     const miss = [];
     for (let i = 0; i < need.length; i += 1) {
       const v = ckObj[need[i][1]] || '';
       if (!String(v).trim()) miss.push(need[i][0]);
+    }
+    if (!miss.length && !String(ckObj['wg-sdk-token'] || '').trim()) {
+      log('jd | ⓘ 无 wg-sdk-token（仅 5 条线需要，其余任务照跑）pin=' + pin);
     }
     return miss;
   }
