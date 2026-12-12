@@ -1,7 +1,13 @@
 /**
  * loon-harvest.js —— Loon 凭证采集器（手机 App → 青龙）
  * ============================================================
- * v1.14.5 ｜ 2026-12-10 ｜ 凭据走 Loon argument，文件本身可公开
+ * v1.14.6 ｜ 2026-12-12 ｜ 凭据走 Loon argument，文件本身可公开
+ *      1.14.6：JD_DEVICE 两处修（12-12 实测 JD_DEVICE 里 eid==wg 100% 相同）：
+ *              ① 每行曾变成 `pin#pin#ua#…`——row 已拼 pin，joinLines 又拼一次，
+ *                 导致所有字段整体后移一位、JD_COOKIE 拼进的是 pin 不是 UA；
+ *              ② 撤回「wg 缺失时用 eid 顶替」的兜底，假 wg 会被京东风控识破；
+ *                 同时把 JD_DEVICE 写入门槛放宽到 uuid+eid（wg 可空），
+ *                 wg 的真假交给 JD_COOKIE 的 5 项闸门把关。
  *      1.14.5：JD_COOKIE 加**必需字段闸门**（对齐 jdck-xp 模块 v1.53）——
  *              pt_key / pt_pin / uuid / x-api-eid-token / wg-sdk-token 缺任一就不写库，
  *              改推一条提示（6h 去重）。理由：京东风控对缺 eid/uuid/wg 的票判「Cookie 已失效」，
@@ -147,7 +153,7 @@ function currentSsid() {
 
 /* ★ 2026-12-09：版本常量改成从文件头常量同步，避免「头写 1.14.2、日志打 1.13.2」的误会。
    以后只改上面 FILE_VER 一处即可。 */
-const FILE_VER = '1.14.5';
+const FILE_VER = '1.14.6';
 const CFG = {
   version: 'harvest-' + FILE_VER,
 
@@ -1258,11 +1264,20 @@ function handleJd(ctx) {
   /* ★ 2026-11-10 实测：京东的 x-api-eid-token 与 wg-sdk-token 都是 jdd01 开头、
      长度 116，抓包里往往只有前者。JDOOK 那套硬要 wg，实测拿 eid 顶上去它能接受
      （任务真的跑起来了）。所以 wg 缺失时用 eid 兜底。 */
-  if (!dev[3] && dev[2]) dev[3] = dev[2];
+  /* ★ 2026-12-12 撤回 eid→wg 兜底（12-12 实测：JD_DEVICE 里 eid==wg 100% 相同，
+     京东风控识破假 wg，App 线一律判「字段残缺」）。缺 wg 就留空，
+     _jdFields 闸门会拦住不写库，避免拿假指纹撞风控。 */
 
-  const devOk = dev[1] && dev[2] && dev[3];   /* uuid + eid + wg 才是风控三件套 */
+  /* ★ 2026-12-12：JD_DEVICE 的写入门槛放宽到 **uuid + eid**（wg 可空）。
+     理由：撤回 eid→wg 兜底后真 wg 经常抓不到，若仍要求三项，
+     JD_DEVICE 会永远写不进（uuid/eid 都白采了）。
+     wg 的真假由 JD_COOKIE 那边的 _jdFields 5 项闸门把关，这里只负责存。 */
+  const devOk = dev[1] && dev[2];
   if (devOk && pinOk) {
-    const row = [pin].concat(dev.map(function (x) { return String(x || '').replace(/[#\n\r]/g, ' '); })).join('#');
+    /* ★ 2026-12-12 修：原来这里已经拼了 pin，joinLines() 又按 `pin + '#' + cookie` 加一次
+       → JD_DEVICE 每行变成 `pin#pin#ua#...`，所有字段整体错位一位，
+         JD_COOKIE 拼接时取到的是 pin 而不是 UA。现只拼字段本身。 */
+    const row = dev.map(function (x) { return String(x || '').replace(/[#\n\r]/g, ' '); }).join('#');
     jobs.push({
       env: 'JD_DEVICE', pin: pin, cron: 0, note: '设备指纹',
       build: function (old) {
