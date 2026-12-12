@@ -1,7 +1,9 @@
 /**
  * loon-harvest.js —— Loon 凭证采集器（手机 App → 青龙）
  * ============================================================
- * v1.14.8 ｜ 2026-12-12 ｜ 凭据走 Loon argument，文件本身可公开
+ * v1.14.9 ｜ 2026-12-12 ｜ 凭据走 Loon argument，文件本身可公开
+ *      1.14.9：JD_COOKIE 闸门支持从 JD_DEVICE 回查补 uuid/eid/wg ——
+ *              京东 App 把票和设备指纹拆在不同请求，单请求永远凑不齐 4 项。
  *      1.14.8：JD_CKDBG 探针升级 —— 带 pt_key 的请求无条件记录（不再被 30 分钟节流
  *              吃掉），行里加 P=Y/N，保留条数 6 → 20。只为排查「App 为什么抓不到
  *              pt_key」，采集逻辑一行没改。
@@ -158,7 +160,7 @@ function currentSsid() {
 
 /* ★ 2026-12-09：版本常量改成从文件头常量同步，避免「头写 1.14.2、日志打 1.13.2」的误会。
    以后只改上面 FILE_VER 一处即可。 */
-const FILE_VER = '1.14.8';
+const FILE_VER = '1.14.9';
 const CFG = {
   version: 'harvest-' + FILE_VER,
 
@@ -1000,11 +1002,28 @@ function handleJd(ctx) {
   if (thor && thor.length >= 30 && pinOk && isWebJd) {
     jobs.push({
       env: 'WEBJD_COOKIE', pin: pin, cron: 0, note: 'thor',
-      build: function (old) {
+      build: function (old, envs) {
         const rows = splitLines(old);
         let hit = null;
         for (let i = 0; i < rows.length; i++) if (rows[i].pin === pin) { hit = rows[i]; break; }
-        const merged = hit ? mergeCookie(hit.cookie, ck) : serializeCookie(ck);
+        /* ★ 2026-12-12：京东 App 把票和设备指纹拆在不同请求里 ——
+           pt_key/pt_pin 在 A 请求，uuid/eid 在 B 请求，单请求永远凑不齐 4 项闸门。
+           这里按 pin 从 JD_DEVICE（本脚本自己存的）回查补齐。 */
+        const _fill = _devFromEnv(envs, pin);
+        let _ck = ck;
+        if (_fill && (_fill.uuid || _fill.eid || _fill.wg)) {
+          _ck = {};
+          Object.keys(ck).forEach(function (k) { _ck[k] = ck[k]; });
+          if (!String(_ck['uuid'] || '').trim() && _fill.uuid) _ck['uuid'] = _fill.uuid;
+          if (!String(_ck['x-api-eid-token'] || '').trim() && _fill.eid) _ck['x-api-eid-token'] = _fill.eid;
+          if (!String(_ck['wg-sdk-token'] || '').trim() && _fill.wg) _ck['wg-sdk-token'] = _fill.wg;
+          if (!String(_ck['User-Agent'] || '').trim() && _fill.ua) _ck['User-Agent'] = _fill.ua;
+          log('jd | ↻ JD_COOKIE 从 JD_DEVICE 补齐设备字段 pin=' + pin
+            + '（uuid=' + ((_fill.uuid && 'Y') || 'N')
+            + ' eid=' + ((_fill.eid && 'Y') || 'N')
+            + ' wg=' + ((_fill.wg && 'Y') || 'N') + '）');
+        }
+        const merged = hit ? mergeCookie(hit.cookie, _ck) : serializeCookie(_ck);
         return upsertRow(old, pin, merged);
       },
     });
@@ -1014,6 +1033,28 @@ function handleJd(ctx) {
      模块原话：「eid_token / wg-sdk-token 是必须项」「关键值不全，本轮未推送」。
      京东风控对缺 eid/uuid/wg 的票会判「Cookie 已失效」，写进青龙只会让脚本白跑。
      所以采到票先查 5 项，缺一项就**不写库**，改为推一条提示让老大去京东开一次 H5 页面。 */
+  /* ★ 2026-12-12：京东 App 把「票」和「设备指纹」拆在不同请求里 ——
+     pt_key/pt_pin 在 A 请求，uuid/eid 在 B 请求，任何单个请求都不全 →
+     4 项闸门永远过不了。这里从 JD_DEVICE（本脚本自己存的）按 pin 回查补齐。 */
+  function _devFromEnv(envs, pin) {
+    try {
+      const raw = String((envs && (envs.JD_DEVICE || envs['JD_DEVICE'])) || '');
+      for (let i = 0; i < raw.split('\n').length; i++) {
+        const ln = raw.split('\n')[i].trim();
+        if (!ln) continue;
+        const f = ln.split('#');
+        /* 兼容 11 段（pin#pin#ua#uuid#eid#wg…）与 10 段（pin#ua#uuid#eid#wg…）*/
+        let p0, dev;
+        if (f.length >= 11 && f[0] === f[1]) { p0 = f[0]; dev = f.slice(2); }
+        else if (f.length >= 10) { p0 = f[0]; dev = f.slice(1); }
+        else continue;
+        if (p0 !== pin) continue;
+        return { ua: dev[0] || '', uuid: dev[1] || '', eid: dev[2] || '', wg: dev[3] || '' };
+      }
+    } catch (e) {}
+    return null;
+  }
+
   function _jdFields(ckObj) {
     /* ★ 2026-12-12：wg 降为可选。JDOOOK 官方 README 原文：
        「按脚本才需要 wg_token……只有 task_wegame / jd_ttgjd / task_ap /
