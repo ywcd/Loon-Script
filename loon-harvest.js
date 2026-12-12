@@ -1,7 +1,10 @@
 /**
  * loon-harvest.js —— Loon 凭证采集器（手机 App → 青龙）
  * ============================================================
- * v1.14.7 ｜ 2026-12-12 ｜ 凭据走 Loon argument，文件本身可公开
+ * v1.14.8 ｜ 2026-12-12 ｜ 凭据走 Loon argument，文件本身可公开
+ *      1.14.8：JD_CKDBG 探针升级 —— 带 pt_key 的请求无条件记录（不再被 30 分钟节流
+ *              吃掉），行里加 P=Y/N，保留条数 6 → 20。只为排查「App 为什么抓不到
+ *              pt_key」，采集逻辑一行没改。
  *      1.14.7：JD_COOKIE 闸门把 wg 降为**可选**（JDOOOK 官方：只有 5 条线需要
  *              wg_token，其余脚本照跑）。原来卡 5 项导致缺 wg 的新票全被拦。
  *      1.14.6：JD_DEVICE 两处修（12-12 实测 JD_DEVICE 里 eid==wg 100% 相同）：
@@ -155,7 +158,7 @@ function currentSsid() {
 
 /* ★ 2026-12-09：版本常量改成从文件头常量同步，避免「头写 1.14.2、日志打 1.13.2」的误会。
    以后只改上面 FILE_VER 一处即可。 */
-const FILE_VER = '1.14.7';
+const FILE_VER = '1.14.8';
 const CFG = {
   version: 'harvest-' + FILE_VER,
 
@@ -913,7 +916,10 @@ function handleJd(ctx) {
       if (!/(^|\.)jd\.com$/i.test(h)) return [];
       const ckx = ctx.cookie || {};
       const hasW = !!ckx['wskey'];
-      const keyHost = /(^|\.)(blackhole\.m|perf\.m|im-x|msg\.m|wskey)\.jd\.com$/i.test(h);
+      const hasP = !!(ckx['pt_key'] || ckx['light_key']);
+      /* ★ 2026-12-12：带 pt_key 的请求无条件记录（原来被 30 分钟节流吃掉，
+         导致排查「为什么 App 抓不到 pt_key」时看不到证据）。 */
+      const keyHost = hasP || /(^|\.)(blackhole\.m|perf\.m|im-x|msg\.m|wskey)\.jd\.com$/i.test(h);
       const mapKey = 'ckdbg_hosts';
       let map = {};
       try { map = JSON.parse(prefGet(mapKey, '{}') || '{}') || {}; } catch (e) { map = {}; }
@@ -934,9 +940,10 @@ function handleJd(ctx) {
       /* ★ 2026-12-09：网页域（www/passport）也记键名 —— 排查 thor 为什么抓不到时，
          只有 n=21 看不出到底是哪 21 个键，无从判断是「被截断」还是「本来就不带 thor」。 */
       const isWebProbe = /^(www|passport)\.jd\.com$/i.test(h);
-      const showKeys = hasW || isWebProbe;
-      const line = (stamp + ' ' + h + ' n=' + keys.length + ' W=' + (hasW ? 'Y' : 'N')
-        + (showKeys ? ' keys=' + keys.join(',') : '')).slice(0, 400);
+      const showKeys = hasW || hasP || isWebProbe;
+      const line = (stamp + ' ' + h + ' n=' + keys.length
+        + ' P=' + (hasP ? 'Y' : 'N') + ' W=' + (hasW ? 'Y' : 'N')
+        + (showKeys ? ' keys=' + keys.join(',') : '')).slice(0, 500);
       return [{
         env: 'JD_CKDBG', pin: '_', cron: 0, note: 'wskey探针', quiet: true,
         build: function (old) {
@@ -944,7 +951,7 @@ function handleJd(ctx) {
             .map(function (x) { return x.trim(); })
             .filter(function (x) { return /^[0-9]{2}:[0-9]{2}:[0-9]{2}\s/.test(x) && x !== line; });
           rows.unshift(line);
-          const out = rows.slice(0, 6).join('\n');
+          const out = rows.slice(0, 20).join('\n');
           if (out === String(old || '').trim()) return null;
           return out;
         },
