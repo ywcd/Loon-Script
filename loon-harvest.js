@@ -710,7 +710,20 @@ function runCron(tok, id) {
  * 现在两种格式都认：有 # 走老路，没有就从 pt_pin= 取 pin。 */
 function splitLines(value) {
   return String(value || '').split('\n').map(function (s) { return s.trim(); })
-    .filter(function (s) { return s && (s.indexOf('#') > 0 || /(?:^|;)\s*pt_pin=/.test(s)); })
+    .filter(function (s) {
+      if (!s) return false;
+      if (!(s.indexOf('#') > 0 || /(?:^|;)\s*pt_pin=/.test(s))) return false;
+      /* ★ 2026-12-13：**丢掉「说明/占位行」**。JD_CRUMBS 变量里曾有一行
+         「（Loon 1.15.4 起自动写入：pin#k=v;k=v 非凭证字段，如 …）」，含 # 被当成
+         pin#cookie 解析，结果被补票逻辑并进真账号 → 票里混入非 ASCII 段，
+         Cookie 头发请求直接 UnicodeEncodeError，看着像「刚抓就失效」。
+         判据：**载荷（# 之后）必须全 ASCII 可打印** —— Cookie 本来就不可能有中文；
+         pin 允许中文（京东昵称），所以只查 # 之后那段。 */
+      const _i = s.indexOf('#');
+      const _payload = _i > 0 ? s.slice(_i + 1) : s;
+      if (/[^\x20-\x7E]/.test(_payload)) return false;
+      return true;
+    })
     .map(function (line) {
       const i = line.indexOf('#');
       if (i > 0) return { pin: line.slice(0, i).trim(), cookie: line.slice(i + 1).trim() };
@@ -723,15 +736,19 @@ function joinLines(rows) {
   return rows.map(function (r) { return r.cookie ? (r.pin + '#' + r.cookie) : r.pin; }).join('\n');
 }
 
-/* 换掉 pin 那一行的 payload；没有就追加 */
+/* 换掉 pin 那一行的 payload；没有就追加。
+   ★ 2026-12-13：payload 里若开头又带 `pin#`（历史脏数据 pin#pin#cookie），
+   这里统一剥掉，避免每轮把前缀再叠一层。 */
 function upsertRow(value, pin, payload) {
   const rows = splitLines(value);
+  let body = String(payload == null ? '' : payload).trim();
+  while (body.indexOf(pin + '#') === 0) body = body.slice(pin.length + 1).trim();
   let hit = null;
   for (let i = 0; i < rows.length; i++) {
     if (rows[i].pin === pin) { hit = rows[i]; break; }
   }
-  if (hit) hit.cookie = payload;
-  else rows.push({ pin: pin, cookie: payload });
+  if (hit) hit.cookie = body;
+  else rows.push({ pin: pin, cookie: body });
   return joinLines(rows);
 }
 
