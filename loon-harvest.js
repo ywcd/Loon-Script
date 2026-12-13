@@ -1,7 +1,10 @@
 /**
  * loon-harvest.js —— Loon 凭证采集器（手机 App → 青龙）
  * ============================================================
- * v1.15.4 ｜ 2026-12-13 ｜ 凭据走 Loon argument，文件本身可公开
+ * v1.15.5 ｜ 2026-12-13 ｜ 凭据走 Loon argument，文件本身可公开
+ *      1.15.5：修「新包把旧字段冲掉」—— 2 号 JD_COOKIE 从 67 键掉到 16 键，
+ *              原因是 mergeCookie 之外还走了 serializeCookie(新包)。现在统一 mergeKeepAll：
+ *              新包覆盖同名键，**旧行里有、新包没有的键全部保留**。
  *      1.15.4：① **skey 整段抓取后自己配对 pin** —— 一条 pin#jskey 常「这包只有 jskey、下包才带 pin」，
  *              现在按「本包 pin → 已有变量配对（pwdt_id/mba_muid/uuid/pin_hash）→ 设备池 → JD_DEVICE」
  *              找主人，同号归并成一行，无主纯行配对上后收编删除，不再攒重复行。
@@ -180,7 +183,7 @@ function currentSsid() {
 
 /* ★ 2026-12-09：版本常量改成从文件头常量同步，避免「头写 1.14.2、日志打 1.13.2」的误会。
    以后只改上面 FILE_VER 一处即可。 */
-const FILE_VER = '1.15.4';
+const FILE_VER = '1.15.5';
 const CFG = {
   version: 'harvest-' + FILE_VER,
 
@@ -419,6 +422,29 @@ function serializeCookie(obj) {
   });
   return rest.map(function (k) { return k + '=' + obj[k]; })
     .concat(ua.map(function (k) { return k + '=' + obj[k]; })).join(';');
+}
+
+/* ============================================================
+ * 2026-12-13：**旧字段不能丢**
+ * 现象：2 号 JD_COOKIE 从 67 个键掉到 16 个 —— 新抓到的包只带了 16 个键，
+ *       而 serializeCookie(新包) 之后整行就是 16 个键，原来补好的 uuid/eid/UA/ipLoc 全没了。
+ * 规则：合并时以「新包」为准覆盖同名键，但**旧行里有、新包没有的键一律保留**。
+ *       （冻结/过期字段不在此列，京东自己的会话字段由新包覆盖即可。）
+ * ============================================================ */
+const DROP_ON_MERGE = ['JD_LOGIN_STATE', 'loginas'];   // 这些是新包再生时的旧状态，保留反而出错
+
+function mergeKeepAll(existing, incoming) {
+  /* 2026-12-13：existing 是旧行 cookie 串、incoming 可能是 cookie 串也可能是对象，两种都认；
+     先各自 parse 成对象再合并 —— 直接把字符串当对象遍历会变成 0=a;1==;2=1 这种垃圾键。 */
+  const base = parseCookie(existing || '');
+  const inc = (incoming && typeof incoming === 'object') ? incoming : parseCookie(incoming || '');
+  const out = {};
+  Object.keys(base).forEach(function (k) { out[k] = base[k]; });
+  Object.keys(inc).forEach(function (k) {
+    if (DROP_ON_MERGE.indexOf(k) >= 0) return;
+    out[k] = inc[k];
+  });
+  return serializeCookie(out);
 }
 
 /* 采集上下文：请求 cookie + 响应 set-cookie 合并（响应优先，那是刚下发的） */
@@ -1293,7 +1319,7 @@ function handleJd(ctx) {
           log('jd | ⛔ 补齐后仍缺 ' + _still.join('/') + '（pin=' + pin + '）→ 本轮不写 JD_COOKIE');
           return null;
         }
-        const merged = hit ? mergeCookie(hit.cookie, _ck) : serializeCookie(_ck);
+        const merged = hit ? mergeKeepAll(hit.cookie, _ck) : serializeCookie(_ck);
         return upsertRow(old, pin, merged);
       },
     });
@@ -1408,7 +1434,7 @@ function handleJd(ctx) {
           }
           if (!String(_ck['uuid'] || '').trim() && _uuid) _ck['uuid'] = _uuid;
         } catch (e) {}
-        const merged = hit ? mergeCookie(hit.cookie, _ck) : serializeCookie(_ck);
+        const merged = hit ? mergeKeepAll(hit.cookie, _ck) : serializeCookie(_ck);
         return upsertRow(old, pin, merged);
       },
     });
