@@ -1,7 +1,9 @@
 /**
  * loon-harvest.js —— Loon 凭证采集器（手机 App → 青龙）
  * ============================================================
- * v1.15.2 ｜ 2026-12-13 ｜ 凭据走 Loon argument，文件本身可公开
+ * v1.15.3 ｜ 2026-12-13 ｜ 凭据走 Loon argument，文件本身可公开
+ *      1.15.3：闸门日志改成「提示」措辞（原来写「本轮不写」其实照样写，误导排查）；
+ *              本包只有票、没 uuid 时，按「同 pin 已有行 / 设备池」的 uuid 补齐后再判。
  *      1.15.2：**撤回 JD_DEVICE → 票 的硬回填** —— 12-13 实测 JD_DEVICE 里 2 号的 eid
  *              与 1 号一字不差（假 eid），回填只会把假指纹写进票。现在设备值只认「包里实抓到」的，
  *              存进按 uuid 的池子；JD_DEVICE 只用来认「这台机是哪个 uuid」。
@@ -173,7 +175,7 @@ function currentSsid() {
 
 /* ★ 2026-12-09：版本常量改成从文件头常量同步，避免「头写 1.14.2、日志打 1.13.2」的误会。
    以后只改上面 FILE_VER 一处即可。 */
-const FILE_VER = '1.15.0';
+const FILE_VER = '1.15.3';
 const CFG = {
   version: 'harvest-' + FILE_VER,
 
@@ -1107,6 +1109,18 @@ function handleJd(ctx) {
            只用来「找这台机是哪台」，值一律以设备池（真抓到的）为准。 */
         const _fill = devByPin(envs, pin);
         let _ck = ck;
+        /* ★ 2026-12-13：本包只有票没有 uuid 时，用「同 pin 已有行」的 uuid 认设备；
+           设备池里这台机有 uuid 也能认；都没有 → 下面按缺 uuid 拒绝。 */
+        if (!String(_ck['uuid'] || '').trim()) {
+          const _k0 = {};
+          Object.keys(_ck).forEach(function (k) { _k0[k] = _ck[k]; });
+          const _u0 = curUuid({}, _old, _fill) || Object.keys(devPoolRead())[0] || '';
+          if (_u0) {
+            _k0['uuid'] = _u0;
+            _ck = _k0;
+            log('jd | ↺ 本包无 uuid → 按本机 uuid 补齐（' + _u0.slice(0, 8) + '…）pin=' + pin);
+          }
+        }
         /* ★ 2026-12-13：网页票再按「本机 uuid」的设备池拼齐（thor 只在本请求里，别的字段可以拼） */
         try {
           const _old2 = hit ? parseCookie(hit.cookie) : {};
@@ -1183,7 +1197,9 @@ function handleJd(ctx) {
   }
   const _miss = _jdFields(ck);
   if (ptKey && pinOk && !isWebJd && _miss.length) {
-    log('jd | ⛔ 缺必需字段 ' + _miss.join('/') + '（pin=' + pin + '）→ 本轮不写 JD_COOKIE');
+    /* 2026-12-13：**这条日志只是提示，不阻断**（1.15.0 起闸门已后移到 build()）。
+       缺的字段先让设备池补；补完仍缺 uuid 才真的不写（写进去也没法跑）。 */
+    log('jd | ⓘ 本包缺 ' + _miss.join('/') + '（pin=' + pin + '）→ 先用设备池补，补齐照常入库');
     /* 同账号 6 小时内只提示一次，避免每次打开京东都弹 */
     try {
       const _k = 'jdfield-warn-' + pin;
