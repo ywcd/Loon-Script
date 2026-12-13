@@ -1,7 +1,12 @@
 /**
  * loon-harvest.js —— Loon 凭证采集器（手机 App → 青龙）
  * ============================================================
- * v1.15.3 ｜ 2026-12-13 ｜ 凭据走 Loon argument，文件本身可公开
+ * v1.15.4 ｜ 2026-12-13 ｜ 凭据走 Loon argument，文件本身可公开
+ *      1.15.4：① **skey 整段抓取后自己配对 pin** —— 一条 pin#jskey 常「这包只有 jskey、下包才带 pin」，
+ *              现在按「本包 pin → 已有变量配对（pwdt_id/mba_muid/uuid/pin_hash）→ 设备池 → JD_DEVICE」
+ *              找主人，同号归并成一行，无主纯行配对上后收编删除，不再攒重复行。
+ *              ② 新增变量 **JD_CRUMBS**：不管有没有 pt_key，抓到的非凭证键（3AB9…/__jdv/ipLoc-djd/
+ *              unionwsws…）都按 pin 归并写进去，只补不删；ck_fill 补票时可直接取。
  *      1.15.3：闸门日志改成「提示」措辞（原来写「本轮不写」其实照样写，误导排查）；
  *              本包只有票、没 uuid 时，按「同 pin 已有行 / 设备池」的 uuid 补齐后再判。
  *      1.15.2：**撤回 JD_DEVICE → 票 的硬回填** —— 12-13 实测 JD_DEVICE 里 2 号的 eid
@@ -175,7 +180,7 @@ function currentSsid() {
 
 /* ★ 2026-12-09：版本常量改成从文件头常量同步，避免「头写 1.14.2、日志打 1.13.2」的误会。
    以后只改上面 FILE_VER 一处即可。 */
-const FILE_VER = '1.15.3';
+const FILE_VER = '1.15.4';
 const CFG = {
   version: 'harvest-' + FILE_VER,
 
@@ -764,31 +769,145 @@ function jdPinFromEnvs(envs, ck) {
    特价版 App 只给 wskey，不给 pt_pin；180 的 parse_wskey_blob 支持纯行，
    换 CK 时从 genToken 结果里拿 pt_pin。
    ⚠️ 不能走 splitLines/upsertRow —— 它们会把不含 # 的纯行直接丢掉。 */
-function upsertWskeyLine(value, pin, payload, wscKey) {
-  const lines = String(value || '').split('\n').map(function (s) { return s.trim(); }).filter(Boolean);
-  for (let i = 0; i < lines.length; i++) {
-    if (lines[i] === payload) return null;
-    if (lines[i].slice(-(payload.length + 1)) === '#' + payload) return null;
-  }
-  /* 2026-12-08：防倒退（WSCK/WSKEY 谁更新）留到「时间戳方案」验证后再上。
-     本版只修「始终采 wskey」。wscKey 参数保留给下一版用，当前不参与判断。 */
-  if (pin) {
-    for (let i = 0; i < lines.length; i++) {
-      const k = lines[i].indexOf('#');
-      if (k > 0 && lines[i].slice(0, k).trim() === pin) {
-        lines[i] = pin + '#' + payload;
-        return lines.join('\n');
+function _pinHash(pin) {
+  /* psyduck 口径：Java String.hashCode 的 32 位无符号十六进制 */
+  let h = 0;
+  for (let i = 0; i < String(pin || '').length; i++) h = (Math.imul(31, h) + String(pin).charCodeAt(i)) >>> 0;
+  return h.toString(16);
+}
+
+/* 2026-12-13：从「本包 + 已有变量」里给 wskey 找出主人。返回 {pin, why} 或 {pin:'', why:''} */
+function _matchWskeyPin(ev) {
+  try {
+    const envs = ev.envs || [];
+    const wantHash = String(ev.hash || '').toLowerCase();
+    const wantUnion = String(ev.union || '');
+    const wantMuid = String(ev.muid || '');
+    const wantUuid = String(ev.uuid || '');
+    const jdRows = [];
+    const devRows = [];
+    for (let i = 0; i < envs.length; i++) {
+      const e = envs[i];
+      if (e.name === 'JD_COOKIE') jdRows.push.apply(jdRows, splitLines(e.value));
+      if (e.name === 'JD_DEVICE') devRows.push.apply(devRows, splitLines(e.value));
+    }
+    /* ② pin_hash 反查 */
+    if (wantHash) {
+      for (let i = 0; i < jdRows.length; i++) {
+        const c = parseCookie(jdRows[i].cookie);
+        if (_pinHash(c['pt_pin'] || c['pin'] || jdRows[i].pin) === wantHash) {
+          return { pin: jdRows[i].pin, why: 'pin_hash' };
+        }
       }
     }
-    lines.push(pin + '#' + payload);
-    return lines.join('\n');
+    /* ③ 同设备指纹反查（unionwsws / mba_muid） */
+    if (wantUnion || wantMuid) {
+      for (let i = 0; i < jdRows.length; i++) {
+        const c = parseCookie(jdRows[i].cookie);
+        if ((wantUnion && c['unionwsws'] === wantUnion) || (wantMuid && c['mba_muid'] === wantMuid)) {
+          return { pin: jdRows[i].pin, why: '设备指纹' };
+        }
+      }
+    }
+    /* ④ 设备池：同 uuid 的最近活跃号 */
+    if (wantUuid) {
+      const pool = devPoolGet(wantUuid);
+      if (pool && pool._pin) return { pin: String(pool._pin), why: '设备池' };
+    }
+    /* ⑤ JD_DEVICE 里同 uuid */
+    for (let i = 0; i < devRows.length; i++) {
+      const f = String(devRows[i].cookie || '').split('#');
+      if (!wantUuid) break;
+      if (f.indexOf(wantUuid) > 0) return { pin: devRows[i].pin, why: 'JD_DEVICE' };
+    }
+  } catch (e) {}
+  return { pin: '', why: '' };
+}
+
+function _pinHash(pin) {
+  /* psyduck 口径：Java String.hashCode（有符号十进制），再给 32 位无符号十六进制两种都认 */
+  let h = 0;
+  for (let i = 0; i < String(pin || '').length; i++) h = (Math.imul(31, h) + String(pin).charCodeAt(i)) | 0;
+  return { dec: String(h), hex: (h >>> 0).toString(16) };
+}
+
+/* 从「本包 + 已有变量」里给 skey 找出主人。返回 {pin, why}；找不到 pin 为空。 */
+function _matchSkeyPin(ev) {
+  try {
+    const ck = ev.ck || {};
+    const envs = ev.envs || [];
+    /* ① 本包自带 pin */
+    const own = ck['pt_pin'] || ck['pin'] || '';
+    if (validPin(own)) return { pin: jdSafeDecode(own).trim(), why: '本包 pin' };
+    /* ② / ③ 复用已验证的配对器：pwdt_id / mba_muid / uuid 唯一命中，unionwsws 作兜底，
+           pin_hash 按 JD_COOKIE 现算比对（同一台手机两个号时不会乱配） */
+    const byEnv = jdPinFromEnvs(envs, ck);
+    if (byEnv) return { pin: byEnv, why: '已有变量配对' };
+    /* ④ 设备池：这台机最近活跃的是哪个号 */
+    const uuid = String(ck['uuid'] || '').trim();
+    if (uuid) {
+      const pool = devPoolGet(uuid);
+      if (pool && pool._pin && validPin(pool._pin)) return { pin: String(pool._pin), why: '设备池' };
+    }
+    /* ⑤ JD_DEVICE 里同 uuid 的唯一一行 */
+    const dev = devByPin ? null : null;
+    for (let i = 0; i < envs.length; i++) {
+      if (envs[i].name !== 'JD_DEVICE') continue;
+      const rows = splitLines(envs[i].value || '');
+      const hit = rows.filter(function (r) { return uuid && String(r.cookie || '').indexOf(uuid) > 0; });
+      if (hit.length === 1 && validPin(hit[0].pin)) return { pin: hit[0].pin, why: 'JD_DEVICE' };
+      break;
+    }
+  } catch (e) {}
+  return { pin: '', why: '' };
+}
+
+function upsertWskeyLine(value, pin, payload, wscKey, ev) {
+  /* 2026-12-13（老大定：「skey 整段抓取后自己去拼接配对对应 pin」）——
+     一条 `pin#jskey` 常常「这一包只有 jskey、下一包才带 pin」，旧实现只会
+     「同 pin 覆盖/追加」，于是一个号攒好几行、无主的纯行永远没主人。
+     现在：① 先按证据找主人（本包 pin → 已有变量配对 → 设备池 → JD_DEVICE）
+           ② 同号的旧行一律**归并成一行**
+           ③ 仍未找到主人：保留纯行，等下一次抓包配对上后**收编并删除纯行** */
+  ev = ev || {};
+  let owner = validPin(pin) ? String(pin).trim() : '';
+  let why = owner ? '本包 pin' : '';
+  if (!owner) {
+    const m = _matchSkeyPin(ev);
+    owner = m.pin || '';
+    why = m.why || '';
+    if (owner) log('jd | ↪ skey 无 pin，按「' + why + '」配对到 ' + owner);
   }
-  /* 无 pin：若有旧的纯行就替换（同一台手机换号重登，旧票已废），否则追加 */
-  for (let i = 0; i < lines.length; i++) {
-    if (lines[i].indexOf('#') < 0) { lines[i] = payload; return lines.join('\n'); }
+  const rawLines = String(value || '').split('\n').map(function (x) { return x.trim(); }).filter(Boolean);
+  const bodyOf = function (l) { const k = l.indexOf('#'); return k > 0 ? l.slice(k + 1) : l; };
+  const pinOf = function (l) { const k = l.indexOf('#'); return k > 0 ? l.slice(0, k).trim() : ''; };
+  if (rawLines.some(function (l) { return bodyOf(l) === payload; })) {
+    /* 内容已在库里：若它现在有了主人而老行没 pin，就把它收编（补上 pin） */
+    if (!owner) return null;
+    const orphanIdx = rawLines.findIndex(function (l) { return !pinOf(l) && bodyOf(l) === payload; });
+    if (orphanIdx < 0) return null;
   }
-  lines.push(payload);
-  return lines.join('\n');
+  const out = [];
+  let placed = false;
+  for (let i = 0; i < rawLines.length; i++) {
+    const l = rawLines[i];
+    const lp = pinOf(l);
+    if (owner && lp === owner) {
+      if (!placed) { out.push(owner + '#' + payload); placed = true; }   /* 同号只留最新一行 */
+      continue;
+    }
+    if (owner && !lp) {
+      /* 无主纯行：同一把 key（本包或 WSCK 权威副本）→ 收编；别的纯行原样保留 */
+      const b = bodyOf(l);
+      if (b === payload || (wscKey && b === wscKey)) continue;
+    }
+    if (!owner && !lp && bodyOf(l) === payload) continue;
+    out.push(l);
+  }
+  if (owner && !placed) out.push(owner + '#' + payload);
+  if (!owner) out.push(payload);
+  const nv = out.join('\n');
+  return nv === String(value || '').trim() ? null : nv;
 }
 
 /*
@@ -810,7 +929,7 @@ function upsertWskeyLine(value, pin, payload, wscKey) {
  * ============================================================ */
 const DEV_STABLE = ['uuid', 'd_brand', 'd_model', 'os_version', 'build', 'client_version', 'screen'];
 const DEV_SESSION = ['x-api-eid-token', 'wg-sdk-token', '3AB9D23F7A4B3C9B', '3AB9D23F7A4B3CSS',
-  'sdtoken', 'mba_muid'];
+  'sdtoken', 'mba_muid', 'unionwsws', 'whwswswws'];
 
 function devPoolRead() {
   try {
@@ -839,6 +958,7 @@ function devPoolPut(uuid, fields, hasTicket) {
   DEV_STABLE.forEach(put);
   if (hasTicket) DEV_SESSION.forEach(put);
   cur.uuid = uuid;
+  if (fields && fields.__pin) cur._pin = String(fields.__pin);
   pool[uuid] = cur;
   devPoolWrite(pool);
   return cur;
@@ -1094,7 +1214,41 @@ function handleJd(ctx) {
   }
   if (!ptKey && !wskey) return _probe.concat(_ckProbe, _h5stProbe);
 
-  const jobs = [].concat(_h5stProbe, _ckProbe);
+  /* ★ 2026-12-13（老大定：「有用的非 ck 部分变量，抓到了就写进去，ck 缺也不影响」）——
+     京东请求里的 38 个指纹/埋点键（3AB9…/__jdv/__jda/ipLoc-djd/unionwsws…）本身就是有用信息：
+     ① 补票时要用（ck_fill 从 WEBJD_COOKIE / 这里取）
+     ② 缺什么字段一眼能看出来
+     所以不论这包有没有 pt_key，抓到的非凭证键都落到 JD_CRUMBS（pin#k=v;k=v），
+     同号归并、只补不删、不覆盖已有值。凭证键（pt_key / wskey / thor…）不进这里，避免重复泄露。 */
+  const _crumbsJob = (function () {
+    try {
+      const skip = { 'pt_key': 1, 'wskey': 1, 'thor': 1, 'pt_pin': 1, 'light_key': 1, 'wg-sdk-token': 1 };
+      const pick = {};
+      Object.keys(ck).forEach(function (k) {
+        if (skip[k]) return;
+        const v = String(ck[k] || '').trim();
+        if (!v || v.length > 400) return;
+        pick[k] = v.replace(/[;\n\r]/g, ' ');
+      });
+      if (!validPin(pin) || Object.keys(pick).length < 3) return [];
+      return [{
+        env: 'JD_CRUMBS', pin: pin, cron: 0, note: '非凭证字段', quiet: true,
+        build: function (old) {
+          const rows = splitLines(old);
+          const cur = rows.find(function (r) { return r.pin === pin; });
+          const base = cur ? parseCookie(cur.cookie) : {};
+          let added = 0;
+          Object.keys(pick).forEach(function (k) {
+            if (!base[k]) { base[k] = pick[k]; added += 1; }
+          });
+          if (!added && cur) return null;
+          return upsertRow(old, pin, serializeCookie(base));
+        },
+      }];
+    } catch (e) { return []; }
+  })();
+
+  const jobs = [].concat(_h5stProbe, _ckProbe, _crumbsJob);
   /* ★ thor 单独写 WEBJD_COOKIE（格式 pin#完整Cookie），供网页版接口用 */
   if (thor && thor.length >= 30 && pinOk && isWebJd) {
     jobs.push({
@@ -1279,7 +1433,7 @@ function handleJd(ctx) {
             log('jd | 无 pin 的 wskey 按 JD_COOKIE 配对到 ' + p);
           }
         }
-        /* ★ 2026-12-08：取 JD_WSCK 里同 pin 的那把 key，交给 upsertWskeyLine 做「防倒退」判断。
+        /* ★ 2026-12-12：取 JD_WSCK 里同 pin 的那把 key，交给 upsertWskeyLine 做「防倒退」判断。
            JD_WSCK 是 251 同步的权威副本，极速版重发的旧流量不该盖掉它。 */
         let wscKey = '';
         try {
@@ -1297,7 +1451,15 @@ function handleJd(ctx) {
             }
           }
         } catch (e) {}
-        return upsertWskeyLine(old, p, wskey, wscKey);
+        /* ★ 2026-12-13（老大定：「wskey 整段抓取后自己去拼接配对 pin」）：
+           配对不再只看本包 pt_pin，而是按证据强度依次尝试：
+             ① 本包 pt_pin（最可靠）
+             ② 本包 jdPinHash / pin_hash —— 按 JD_COOKIE 各行 pin 现算比对
+             ③ 本包 unionwsws / mba_muid —— 同设备指纹，用 JD_COOKIE / JD_DEVICE 反查
+             ④ 设备池同 uuid（看哪个号最近来过）
+             ⑤ JD_WSKEY 里现有的「无 pin 纯行」直接接管（同一台手机换号重登）
+           仍配不上才写「无 pin 纯行」，下一轮抓到带 pin 的包再合并。 */
+        return upsertWskeyLine(old, p, wskey, wscKey, { ck: ck, envs: envs || [] });
       },
     };
     jobs.push(wskeyJob);
@@ -1507,9 +1669,13 @@ function handleJd(ctx) {
       '3AB9D23F7A4B3C9B': ck['3AB9D23F7A4B3C9B'] || '',
       '3AB9D23F7A4B3CSS': ck['3AB9D23F7A4B3CSS'] || '',
     };
+    o['unionwsws'] = ck['unionwsws'] || '';
+    o['whwswswws'] = ck['whwswswws'] || '';
     return o;
   })();
   const _seenDevFields = _seenDevRaw;
+  /* 设备池记「这台机最近是哪个号」：wskey 无 pin 时按设备兜底配对用 */
+  _seenDevRaw.__pin = pinOk ? pin : '';
   if (pinOk) {
     const _uuidSeen = String(_seenDevFields['uuid'] || '');
     let _uuidUse = _uuidSeen;
