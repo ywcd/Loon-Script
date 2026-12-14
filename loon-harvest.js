@@ -1,15 +1,17 @@
 /**
  * loon-harvest.js —— Loon 凭证采集器（手机 App → 青龙）
  * ============================================================
- * v1.15.5 ｜ 2026-12-13 ｜ 凭据走 Loon argument，文件本身可公开
+ * v1.15.7 ｜ 2026-12-14 ｜ 诊断脱敏：探针只记录请求元数据，不保存签名/凭证值
+ *      1.15.7：JD_CRUMBS 改用按 pin 的 FNV 标签，只存白名单客户端元数据并定向回填；
+ *              修正 H5ST 探针 functionId 解析，清理日志中的敏感值。
  *      1.15.5：修「新包把旧字段冲掉」—— 2 号 JD_COOKIE 从 67 键掉到 16 键，
  *              原因是 mergeCookie 之外还走了 serializeCookie(新包)。现在统一 mergeKeepAll：
  *              新包覆盖同名键，**旧行里有、新包没有的键全部保留**。
  *      1.15.4：① **skey 整段抓取后自己配对 pin** —— 一条 pin#jskey 常「这包只有 jskey、下包才带 pin」，
  *              现在按「本包 pin → 已有变量配对（pwdt_id/mba_muid/uuid/pin_hash）→ 设备池 → JD_DEVICE」
  *              找主人，同号归并成一行，无主纯行配对上后收编删除，不再攒重复行。
- *              ② 新增变量 **JD_CRUMBS**：不管有没有 pt_key，抓到的非凭证键（3AB9…/__jdv/ipLoc-djd/
- *              unionwsws…）都按 pin 归并写进去，只补不删；ck_fill 补票时可直接取。
+ *              ② JD_CRUMBS 辅助变量当前按 FNV 哈希标签保存白名单元数据；
+ *                 补票器按账号定向读取，早期格式会随账号下次更新迁移。
  *      1.15.3：闸门日志改成「提示」措辞（原来写「本轮不写」其实照样写，误导排查）；
  *              本包只有票、没 uuid 时，按「同 pin 已有行 / 设备池」的 uuid 补齐后再判。
  *      1.15.2：**撤回 JD_DEVICE → 票 的硬回填** —— 12-13 实测 JD_DEVICE 里 2 号的 eid
@@ -183,7 +185,7 @@ function currentSsid() {
 
 /* ★ 2026-12-09：版本常量改成从文件头常量同步，避免「头写 1.14.2、日志打 1.13.2」的误会。
    以后只改上面 FILE_VER 一处即可。 */
-const FILE_VER = '1.15.5';
+const FILE_VER = '1.15.7';
 const CFG = {
   version: 'harvest-' + FILE_VER,
 
@@ -336,6 +338,14 @@ function validPin(p) {
 
 function log(msg) { console.log('[采集] ' + CFG.version + ' | ' + msg); }
 function dbg(msg) { if (CFG.debug) console.log('[采集][debug] ' + msg); }
+function maskAccount(value) {
+  const s = String(value || '');
+  if (s.length <= 4) return '账号****';
+  return s.slice(0, 2) + '****' + s.slice(-2);
+}
+function accountTag(value) {
+  return 'acct_' + shortHash(String(value || '')).padStart(8, '0');
+}
 
 /* 大小写不敏感取头 */
 function getHeader(h, name) {
@@ -463,6 +473,12 @@ function hostOf(url) {
   return m ? m[1].toLowerCase() : '';
 }
 
+/* 诊断日志只记录路径，不保存 query/hash（其中可能有 cookie、签名或令牌）。 */
+function pathOf(url) {
+  const m = String(url || '').match(/^https?:\/\/[^/?#]+([^?#]*)/i);
+  return m && m[1] ? m[1].slice(0, 100) : '/';
+}
+
 function queryOf(url, name) {
   const m = String(url || '').match(new RegExp('[?&]' + name + '=([^&#]*)', 'i'));
   if (!m) return '';
@@ -557,7 +573,7 @@ function http(opts) {
 function parseJson(body, what) {
   let j = null;
   try { j = JSON.parse(body); } catch (e) { /* ignore */ }
-  if (!j) throw new Error(what + '返回非 JSON: ' + String(body).slice(0, 70));
+  if (!j) throw new Error(what + '返回非 JSON');
   return j;
 }
 
@@ -606,7 +622,7 @@ function getToken() {
       }, function (e) {
         /* 1.10：网络错误重试（隧道冷启动/瞬断），400/401 这类不重试 */
         if (tries > 1) {
-          log('panel-retry | 取票网络错误，重试（剩 ' + (tries - 1) + ' 次）：' + String(e && e.message ? e.message : e).slice(0, 60));
+          log('panel-retry | 取票网络错误，重试（剩 ' + (tries - 1) + ' 次）');
           return new Promise(function (res) { setTimeout(res, 1200); })
             .then(function () { return tokenOnce(base, noNode, tries - 1); });
         }
@@ -620,10 +636,10 @@ function getToken() {
       log('panel-fallback | 主面板取票无 token（HTTP ' + r.status + '），改走 panel2');
       return tokenOnce(CFG.panel2, true).then(function (r2) {
         if (r2.tok) { CFG.panel = CFG.panel2; return r2.tok; }
-        throw new Error('鉴权失败 HTTP ' + r2.status + hint + ' ' + String(r2.body).slice(0, 60));
+        throw new Error('鉴权失败 HTTP ' + r2.status + (hint ? ' ' + hint : ''));
       });
     }
-    throw new Error('鉴权失败 HTTP ' + r.status + hint + ' ' + String(r.body).slice(0, 60));
+    throw new Error('鉴权失败 HTTP ' + r.status + (hint ? ' ' + hint : ''));
   }).then(function (tok) {
     prefSet('ql_tok', tok);
     prefSet('ql_tok_exp', NOW + CFG.tokenTTL);
@@ -638,7 +654,7 @@ function getEnvs(tok) {
   }).then(function (r) {
     const j = parseJson(r.body, '读变量');
     if (j.code !== 200 || !Array.isArray(j.data)) {
-      throw new Error('读变量失败 ' + String(r.body).slice(0, 70));
+      throw new Error('读变量失败 HTTP ' + String(r.status || 'unknown'));
     }
     return j.data;
   });
@@ -662,7 +678,7 @@ function putEnv(tok, rec, value) {
     }),
   }).then(function (r) {
     const j = parseJson(r.body, '写变量');
-    if (j.code !== 200) throw new Error('写变量失败 ' + String(r.body).slice(0, 70));
+    if (j.code !== 200) throw new Error('写变量失败 HTTP ' + String(r.status || 'unknown'));
     return true;
   });
 }
@@ -794,7 +810,7 @@ function jdPinFromEnvs(envs, ck) {
     /* 2026-12-08：命中 0 个或 >1 个都只 log，不 return —— 继续试下一个键。
        两个号的 unionwsws 相同（同一台手机），会命中 2 个而被跳过；
        但 pwdt_id 是唯一的，应该继续往下试。 */
-    log('jd | pin 配对：' + name + ' 命中 ' + hits.length + ' 个' + (hits.length ? '（' + hits.join(',') + '）' : '') + '，试下一个键');
+    log('jd | pin 配对：' + name + ' 命中 ' + hits.length + ' 个' + (hits.length ? '（' + hits.map(maskAccount).join(',') + '）' : '') + '，试下一个键');
   }
   const hash = ck['pin_hash'];
   if (hash) {
@@ -919,7 +935,7 @@ function upsertWskeyLine(value, pin, payload, wscKey, ev) {
     const m = _matchSkeyPin(ev);
     owner = m.pin || '';
     why = m.why || '';
-    if (owner) log('jd | ↪ skey 无 pin，按「' + why + '」配对到 ' + owner);
+    if (owner) log('jd | ↪ skey 无 pin，按「' + why + '」配对到 ' + maskAccount(owner));
   }
   const rawLines = String(value || '').split('\n').map(function (x) { return x.trim(); }).filter(Boolean);
   const bodyOf = function (l) { const k = l.indexOf('#'); return k > 0 ? l.slice(k + 1) : l; };
@@ -1080,6 +1096,16 @@ function countKeys(s) {
   return String(s || '').split(';').filter(function (x) { return x.indexOf('=') > 0; }).length;
 }
 
+function crumbPinTag(pin) {
+  return accountTag(String(pin || '').trim());
+}
+
+const JD_CRUMB_SAFE_KEYS = [
+  'd_brand', 'd_model', 'osversion', 'os_version', 'build', 'appbuild',
+  'clientversion', 'client_version', 'screen', 'networktype', 'network_type',
+  'platform', 'lang'
+];
+
 /* ============================================================
  * 各平台 handler
  * 每个返回 [{ env, pin, build(oldValue) -> newValue|null, cron, note }]
@@ -1087,20 +1113,13 @@ function countKeys(s) {
 
 /* ── 京东 ─────────────────────────────────────────────── */
 function handleJd(ctx) {
-  /* ★ 2026-11-28 h5st 探针（为 jskey→CK 找京喜 App 的 h5st appId）
-     背景：jskey 换 pt_key 只剩「h5st + 京喜自己的 appId」这一条路，
-           主站 appId（j2y2p21v7jjyie25）京东不认，京喜那个我们又不知道。
-     h5st 是 10 段分号串，第 2 段就是该 App 的 appId。
-     这里把所有 *.jd.com 请求里的 h5st（query 或 header）记到 JD_H5ST_APPID：
-       每行 `时:分:秒 appid=xxx ua=<UA前20> url=<URL前70>`
-     节流：同一 appid 只记一次（去重），最多留 20 行，不刷爆青龙。 */
+  /* ★ 2026-12-13 v4：h5st 可从 query/body/header 识别；诊断只写路径、参数名和头值长度，
+     不保存签名头值、账号哈希、完整 URL 或请求体片段。 */
   const _h5stProbe = (function () {
     try {
       const h = String(ctx.host || '');
       if (!/(^|\.)jd\.com$/i.test(h)) return [];
-      /* 2026-11-28 v2：h5st 可能不在 URL 而在 POST body 里（api.m.jd.com 多为 POST），
-         所以 url / body / header 三处都查。查不到也不静默返回 —— 记一条 noh5st 诊断行，
-         带上 URL 与 body 前 80 字符，用来判断「脚本没生效」还是「请求真不带 h5st」。 */
+      /* h5st 可能在 URL、POST body 或 header；仅读取其 appId，不记录 h5st 本身。 */
       let h5 = paramOf(ctx.url, ctx.body, 'h5st') || getHeader(reqHeaders, 'h5st') || getHeader(reqHeaders, 'x-h5st') || '';
       try { h5 = decodeURIComponent(h5); } catch (e) {}
       const seg = String(h5).split(';');
@@ -1110,35 +1129,39 @@ function handleJd(ctx) {
       const _d = new Date(NOW + 8 * 3600 * 1000);
       const _p = function (n) { return (n < 10 ? '0' : '') + n; };
       const _stamp = _p(_d.getUTCHours()) + ':' + _p(_d.getUTCMinutes()) + ':' + _p(_d.getUTCSeconds());
-      const line = appId
-        ? (_stamp + ' appid=' + appId + ' ua=' + ua + ' url=' + String(ctx.url || '').slice(0, 70))
-        : (function () {
-            /* v3：URL 会被截断导致看不到末尾参数，所以直接列参数名（不含值） */
-            const u = String(ctx.url || '');
-            const qs = u.indexOf('?') >= 0 ? u.slice(u.indexOf('?') + 1) : '';
-            const names = qs.split('&').map(function (x) { return x.split('=')[0]; })
-              .filter(function (x) { return x; });
-            const fn = (names.indexOf('functionId') >= 0)
-              ? (paramOf(u, '', 'functionId') || '').slice(0, 40) : '';
-            const hnames = Object.keys(reqHeaders || {}).map(function (k) { return String(k).toLowerCase(); })
-              .filter(function (k) { return /h5st|sign|^st$|^sv$|ep|x-rp|jdgs|j-e-c/.test(k); });
-            return _stamp + ' noh5st ua=' + ua + ' fn=' + fn
-              + ' params=[' + names.join(',') + ']'
-              + ' sigHdr=[' + hnames.join(',') + ']'
-              + ' jec=' + String(getHeader(reqHeaders, 'j-e-c') || '').slice(0, 260)
-              + ' xrp=' + String(getHeader(reqHeaders, 'x-rp-client') || '').slice(0, 30)
-              + ' jdgs=' + String(getHeader(reqHeaders, 'jdgs') || '').slice(0, 20)
-              + ' refpkg=' + String(getHeader(reqHeaders, 'x-referer-package') || '').slice(0, 40)
-              + ' ph=' + String((ctx.cookie || {})['pin_hash'] || '').slice(0, 40)
-              + ' body=' + String(ctx.body || '').slice(0, 70);
-          })();
+      const headers = ['h5st', 'x-h5st', 'j-e-c', 'x-rp-client', 'jdgs', 'x-referer-package'];
+      const headerState = headers.map(function (name) {
+        const value = String(getHeader(reqHeaders, name) || '');
+        return name + (value ? ':' + value.length : ':0');
+      }).join(',');
+      const u = String(ctx.url || '');
+      const qs = u.indexOf('?') >= 0 ? u.slice(u.indexOf('?') + 1).split('#')[0] : '';
+      const names = qs.split('&').map(function (x) {
+        try { return decodeURIComponent(x.split('=')[0].replace(/\+/g, ' ')); }
+        catch (e) { return x.split('=')[0]; }
+      }).filter(function (x) { return x; });
+      const bodyText = String(ctx.body || '');
+      const bodyIsJson = /^\s*[\[{]/.test(bodyText);
+      const bodyNames = bodyIsJson ? [] : bodyText.split('&').map(function (x) {
+        try { return decodeURIComponent(x.split('=')[0].replace(/\+/g, ' ')); }
+        catch (e) { return x.split('=')[0]; }
+      }).filter(function (x) { return x; });
+      const paramNames = names.concat(bodyNames.filter(function (x) { return names.indexOf(x) < 0; })).slice(0, 60);
+      const fn = names.indexOf('functionId') >= 0
+        ? paramOf(u, '', 'functionId').slice(0, 40)
+        : (bodyNames.indexOf('functionId') >= 0 ? paramOf('', bodyText, 'functionId').slice(0, 40) : '');
+      const line = _stamp + ' appid=' + (appId || 'none') + ' ua=' + ua
+        + ' host=' + h + ' path=' + pathOf(u) + ' fn=' + fn
+        + ' params=[' + paramNames.join(',') + '] bodyFields=' + bodyNames.length
+        + ' sigHdr=[' + headerState + ']';
       return [{
         env: 'JD_H5ST_APPID', pin: '_', cron: 0, note: 'h5st appId探针', quiet: true,
         build: function (old) {
-          const rows = String(old || '').split('\n').filter(function (x) { return x.trim(); });
-          /* 同一 appid 只留一条，避免同设备反复刷 */
-          const _key = appId ? ('appid=' + appId + ' ')
-            : ('noh5st ' + ua + ' fn=' + (paramOf(ctx.url, '', 'functionId') || '').slice(0, 40));
+          const rows = String(old || '').split('\n').map(function (x) { return x.trim(); })
+            .filter(function (x) {
+              return /^[0-9]{2}:[0-9]{2}:[0-9]{2} appid=(?:[A-Za-z0-9_-]{5,40}|none) ua=[^ ]{0,20} host=[A-Za-z0-9.-]+ path=\/[^ ?#]* fn=[A-Za-z0-9_.-]{0,40} params=\[[A-Za-z0-9_.,-]*\] bodyFields=\d+ sigHdr=\[[A-Za-z0-9_:,-]*\]$/.test(x);
+            });
+          const _key = 'host=' + h + ' path=' + pathOf(u) + ' fn=' + fn;
           if (rows.some(function (r) { return r.indexOf(_key) >= 0; })) return null;
           rows.unshift(line);
           return rows.slice(0, 40).join('\n');
@@ -1154,8 +1177,7 @@ function handleJd(ctx) {
     try {
       const names = Object.keys(reqHeaders || {}).map(function (k) { return String(k).toLowerCase(); }).sort();
       if (!names.length) return [];
-      const v = names.join(',');
-      const url = String(ctx.url || '').slice(0, 60);
+      const v = 'headers=' + names.join(',');
       return [{
         env: 'JD_HEADERS', pin: '_', cron: 0, note: '头名诊断', quiet: true,
         build: function (old) {
@@ -1233,7 +1255,7 @@ function handleJd(ctx) {
     const _ks = Object.keys(ck).map(function (k) { return String(k).toLowerCase(); }).join(',');
     log('jd | 网页域 ' + _h0 + ' keys=' + _ks);
     log('jd | 网页域判定 thor.len=' + (ck['thor'] ? String(ck['thor']).length : 0)
-      + ' pin=' + (ck['pt_pin'] || ck['pin'] || '(无)')
+      + ' pin=' + (ck['pt_pin'] || ck['pin'] ? maskAccount(ck['pt_pin'] || ck['pin']) : '(无)')
       + ' → 写入条件 ' + ((ck['thor'] && String(ck['thor']).length >= 30) ? 'thor✓' : 'thor✗'));
   }
   /* 2026-11-25：京东新版 Cookie 里账号名可能只叫 `pin`（blackhole/perf 这类域名就是），
@@ -1248,7 +1270,7 @@ function handleJd(ctx) {
   const pinOk = validPin(pin);
   if (!pinOk) {
     /* 说清楚是「挡掉了」而不是「没抓到」，不然排查时一头雾水 */
-    if (pin) log('jd | pin 被黑名单/格式挡掉：' + pin + '（京东测试账号会污染真实 pin）');
+    log('jd | pin 被黑名单/格式挡掉（测试账号或格式异常）');
     if (!wskey) return _probe.concat(_ckProbe, _h5stProbe);
     /* 2026-11-26：京东特价版（以及新版 App）的 api.m.jd.com 只带 wskey + pin_hash，
        没有 pt_pin/pin。原逻辑在这里直接 return，wskey 永远写不进 JD_WSKEY。
@@ -1257,35 +1279,41 @@ function handleJd(ctx) {
   }
   if (!ptKey && !wskey) return _probe.concat(_ckProbe, _h5stProbe);
 
-  /* ★ 2026-12-13（老大定：「有用的非 ck 部分变量，抓到了就写进去，ck 缺也不影响」）——
-     京东请求里的 38 个指纹/埋点键（3AB9…/__jdv/__jda/ipLoc-djd/unionwsws…）本身就是有用信息：
-     ① 补票时要用（ck_fill 从 WEBJD_COOKIE / 这里取）
-     ② 缺什么字段一眼能看出来
-     所以不论这包有没有 pt_key，抓到的非凭证键都落到 JD_CRUMBS（pin#k=v;k=v），
-     同号归并、只补不删、不覆盖已有值。凭证键（pt_key / wskey / thor…）不进这里，避免重复泄露。 */
+  /* JD_CRUMBS 仅保存按 pin FNV 短哈希关联的白名单客户端元数据；
+     每次账号更新会清理历史明文 pin 行与非白名单字段。 */
   const _crumbsJob = (function () {
     try {
-      const skip = { 'pt_key': 1, 'wskey': 1, 'thor': 1, 'pt_pin': 1, 'light_key': 1, 'wg-sdk-token': 1 };
       const pick = {};
       Object.keys(ck).forEach(function (k) {
-        if (skip[k]) return;
+        if (JD_CRUMB_SAFE_KEYS.indexOf(String(k).toLowerCase()) < 0) return;
         const v = String(ck[k] || '').trim();
         if (!v || v.length > 400) return;
         pick[k] = v.replace(/[;\n\r]/g, ' ');
       });
-      if (!validPin(pin) || Object.keys(pick).length < 3) return [];
+      if (!validPin(pin)) return [];
       return [{
         env: 'JD_CRUMBS', pin: pin, cron: 0, note: '非凭证字段', quiet: true,
         build: function (old) {
           const rows = splitLines(old);
-          const cur = rows.find(function (r) { return r.pin === pin; });
-          const base = cur ? parseCookie(cur.cookie) : {};
+          const pinTag = crumbPinTag(pin);
+          const cur = rows.find(function (r) { return r.pin === pinTag || r.pin === pin; });
+          const base = {};
+          const previous = cur ? parseCookie(cur.cookie) : {};
+          Object.keys(previous).forEach(function (k) {
+            if (JD_CRUMB_SAFE_KEYS.indexOf(String(k).toLowerCase()) >= 0) base[k] = previous[k];
+          });
           let added = 0;
           Object.keys(pick).forEach(function (k) {
             if (!base[k]) { base[k] = pick[k]; added += 1; }
           });
-          if (!added && cur) return null;
-          return upsertRow(old, pin, serializeCookie(base));
+          const sameSafe = cur && cur.pin === pinTag
+            && Object.keys(previous).length === Object.keys(base).length
+            && Object.keys(base).every(function (k) { return previous[k] === base[k]; });
+          if (!added && sameSafe) return null;
+          if (!added && !cur) return null;
+          const kept = rows.filter(function (r) { return r.pin !== pinTag && r.pin !== pin; });
+          kept.push({ pin: pinTag, cookie: serializeCookie(base) });
+          return joinLines(kept);
         },
       }];
     } catch (e) { return []; }
@@ -1315,7 +1343,7 @@ function handleJd(ctx) {
           if (_u0) {
             _k0['uuid'] = _u0;
             _ck = _k0;
-            log('jd | ↺ 本包无 uuid → 按本机 uuid 补齐（' + _u0.slice(0, 8) + '…）pin=' + pin);
+            log('jd | ↺ 本包无 uuid → 按本机 uuid 补齐（设备池命中）');
           }
         }
         /* ★ 2026-12-13：网页票再按「本机 uuid」的设备池拼齐（thor 只在本请求里，别的字段可以拼） */
@@ -1333,14 +1361,14 @@ function handleJd(ctx) {
         /* 回填后再过一遍闸门；仍不齐就不写 */
         const _still = _jdFields(_ck);
         if (_still.length) {
-          log('jd | ⛔ 补齐后仍缺 ' + _still.join('/') + '（pin=' + pin + '）→ 本轮不写 JD_COOKIE');
+          log('jd | ⛔ 补齐后仍缺 ' + _still.join('/') + ' → 本轮不写 JD_COOKIE');
           return null;
         }
         const merged = hit ? mergeKeepAll(hit.cookie, _ck) : serializeCookie(_ck);
         return upsertRow(old, pin, merged);
       },
     });
-    log('jd | 抓到网页 thor → 写 WEBJD_COOKIE（' + pin + '）');
+    log('jd | 抓到网页 thor → 写 WEBJD_COOKIE（' + maskAccount(pin) + '）');
   }
   /* ★ 2026-12-10：JD_COOKIE 必需字段闸门（对齐 jdck-xp v1.53）
      模块原话：「eid_token / wg-sdk-token 是必须项」「关键值不全，本轮未推送」。
@@ -1385,10 +1413,10 @@ function handleJd(ctx) {
       if (!String(v).trim()) miss.push(need[i][0]);
     }
     if (!String(ckObj['x-api-eid-token'] || '').trim() && !miss.length) {
-      log('jd | ⓘ 这条包没带 eid（uuid/票都在，照常入库，eid 缺的脚本会跳号）pin=' + pin);
+      log('jd | ⓘ 这条包没带 eid（uuid/票都在，照常入库，eid 缺的脚本会跳号）账号=' + maskAccount(pin));
     }
     if (!miss.length && !String(ckObj['wg-sdk-token'] || '').trim()) {
-      log('jd | ⓘ 无 wg-sdk-token（仅 5 条线需要，其余任务照跑）pin=' + pin);
+      log('jd | ⓘ 无 wg-sdk-token（仅 5 条线需要，其余任务照跑）账号=' + maskAccount(pin));
     }
     return miss;
   }
@@ -1396,16 +1424,16 @@ function handleJd(ctx) {
   if (ptKey && pinOk && !isWebJd && _miss.length) {
     /* 2026-12-13：**这条日志只是提示，不阻断**（1.15.0 起闸门已后移到 build()）。
        缺的字段先让设备池补；补完仍缺 uuid 才真的不写（写进去也没法跑）。 */
-    log('jd | ⓘ 本包缺 ' + _miss.join('/') + '（pin=' + pin + '）→ 先用设备池补，补齐照常入库');
+    log('jd | ⓘ 本包缺 ' + _miss.join('/') + '（账号=' + maskAccount(pin) + '）→ 先用设备池补，补齐照常入库');
     /* 同账号 6 小时内只提示一次，避免每次打开京东都弹 */
     try {
-      const _k = 'jdfield-warn-' + pin;
+      const _k = 'jdfield-warn-' + accountTag(pin);
       const _last = Number($persistentStore.read(_k) || 0);
       if (Date.now() - _last > 6 * 3600 * 1000) {
         $persistentStore.write(String(Date.now()), _k);
         if (typeof notify === 'function') {
           notify('京东CK 字段不全，未入库',
-            pin + ' 缺 ' + _miss.join('/') + '\n去京东开一次「我的→京豆」补 eid/uuid 再来');
+            maskAccount(pin) + ' 缺 ' + _miss.join('/') + '\n去京东开一次「我的→京豆」补 eid/uuid 再来');
         }
       }
     } catch (e) {}
@@ -1447,7 +1475,7 @@ function handleJd(ctx) {
             _ck = {};
             Object.keys(ck).forEach(function (k) { _ck[k] = ck[k]; });
             Object.keys(_filled).forEach(function (k) { _ck[k] = _filled[k]; });
-            log('jd | ⇆ 本包缺 ' + Object.keys(_filled).join('/') + ' → 按设备池补齐（uuid=' + _uuid.slice(0, 8) + '…）');
+            log('jd | ⇆ 本包缺 ' + Object.keys(_filled).join('/') + ' → 按设备池补齐');
           }
           if (!String(_ck['uuid'] || '').trim() && _uuid) _ck['uuid'] = _uuid;
         } catch (e) {}
@@ -1473,7 +1501,7 @@ function handleJd(ctx) {
           p = jdPinFromEnvs(envs, ck);
           if (p) {
             wskeyJob.pin = p;
-            log('jd | 无 pin 的 wskey 按 JD_COOKIE 配对到 ' + p);
+            log('jd | 无 pin 的 wskey 按 JD_COOKIE 配对到 ' + maskAccount(p));
           }
         }
         /* ★ 2026-12-12：取 JD_WSCK 里同 pin 的那把 key，交给 upsertWskeyLine 做「防倒退」判断。
@@ -1673,11 +1701,11 @@ function handleJd(ctx) {
      让 JDOOK 拿着假指纹去撞风控。 */
   const _looksTok = function (v) { return /^jdd[A-Za-z0-9_\-]{40,390}$/.test(String(v || '')); };
   if (dev[2] && !_looksTok(dev[2])) {
-    log('jd | eid 形态不像京东 token，丢弃：' + String(dev[2]).slice(0, 16) + '…');
+    log('jd | eid 形态不像京东 token，丢弃（' + String(dev[2]).length + ' 字符）');
     dev[2] = '';
   }
   if (dev[3] && !_looksTok(dev[3])) {
-    log('jd | wg 形态不像京东 token，丢弃：' + String(dev[3]).slice(0, 16) + '…');
+    log('jd | wg 形态不像京东 token，丢弃（' + String(dev[3]).length + ' 字符）');
     dev[3] = '';
   }
 
@@ -1758,11 +1786,9 @@ function handleJd(ctx) {
         const names = DEV_STABLE.concat(DEV_SESSION);
         const have = names.filter(function (k) { return String(pool[k] || '').trim(); });
         const miss = names.filter(function (k) { return !String(pool[k] || '').trim(); });
-        const line = pin + '#' + (_u ? 'dev=' + _u.slice(0, 8) : 'dev=?')
-          + '#有:' + (have.join(',') || '无')
-          + '#缺:' + (miss.join(',') || '无');
+        const line = maskAccount(pin) + '#' + have.map(function (k) { return k + '=1'; }).join(';');
         const rows = String(old || '').split('\n').map(function (x) { return x.trim(); })
-          .filter(function (x) { return x && x.split('#')[0] !== pin; });
+          .filter(function (x) { return x && x.split('#')[0] !== maskAccount(pin); });
         rows.unshift(line);
         const out = rows.slice(0, 10).join('\n');
         return out === String(old || '').trim() ? null : out;
@@ -1823,7 +1849,7 @@ function handleJd(ctx) {
 
 /* ── 淘宝 / 饿了么 / 闪购 ──────────────────────────────── */
 function handleTaobao(ctx) {
-    dbg('taobao | ' + (ctx.url || '').slice(0, 88) + ' ｜ cookie ' + Object.keys(ctx.cookie || {}).length + ' 键' + (getHeader(reqHeaders, 'x-umt') ? ' ｜ x-umt ' + getHeader(reqHeaders, 'x-umt').length + ' 字符' : ''));
+    dbg('taobao | ' + pathOf(ctx.url) + ' ｜ cookie ' + Object.keys(ctx.cookie || {}).length + ' 键' + (getHeader(reqHeaders, 'x-umt') ? ' ｜ x-umt ' + getHeader(reqHeaders, 'x-umt').length + ' 字符' : ''));
   const jobs = [];
 
   /* ① x-umt 设备头 —— 幸运星领奖必须要它，这是唯一能拿到真值的地方 */
@@ -1842,7 +1868,7 @@ function handleTaobao(ctx) {
       if (!Array.isArray(_seen)) _seen = [];
       const _u = String(ctx.url || '');
       const _line = new Date().toISOString().slice(11, 19) + ' '
-        + (umt ? ('umt=' + umt.length) : 'no-umt') + ' ' + _u.slice(0, 84);
+        + (umt ? ('umt=' + umt.length) : 'no-umt') + ' ' + pathOf(_u);
       _seen.push(_line);
       if (_seen.length > 4) _seen = _seen.slice(-4);
       prefSet('tb_seen', JSON.stringify(_seen));
@@ -1901,7 +1927,7 @@ function handleTaobao(ctx) {
 
 /* ── 闲鱼 ─────────────────────────────────────────────── */
 function handleXianyu(ctx) {
-    dbg('xianyu | ' + (ctx.url || '').slice(0, 88) + ' ｜ cookie ' + Object.keys(ctx.cookie || {}).length + ' 键' + (getHeader(reqHeaders, 'x-umt') ? ' ｜ x-umt ' + getHeader(reqHeaders, 'x-umt').length + ' 字符' : ''));
+    dbg('xianyu | ' + pathOf(ctx.url) + ' ｜ cookie ' + Object.keys(ctx.cookie || {}).length + ' 键' + (getHeader(reqHeaders, 'x-umt') ? ' ｜ x-umt ' + getHeader(reqHeaders, 'x-umt').length + ' 字符' : ''));
   const ck = ctx.cookie;
   const unb = ck['unb'] || ck['munb'] || '';
   if (!unb) return [];
@@ -1927,14 +1953,14 @@ function handleUnicom(ctx) {
   /* token 在请求头，appId 在 query，手机号藏在 UA 的 desmobile 里 */
   const token = getHeader(reqHeaders, 'token') || getHeader(reqHeaders, 'token_online');
     if (!token || String(token).length < 16) {
-      dbg('unicom | 缺 token 头（拿到 ' + String(token || '').length + ' 字符）| ' + (ctx.url || '').slice(0, 90));
+      dbg('unicom | 缺 token 头（拿到 ' + String(token || '').length + ' 字符）| ' + pathOf(ctx.url));
       return [];
     }
 
   const appId = paramOf(ctx.url, ctx.body, 'appId') || paramOf(ctx.url, ctx.body, 'appid')
              || paramOf(ctx.url, ctx.body, 'app_id') || '';
     if (!appId || appId.length < 20) {
-      dbg('unicom | 缺 appId（拿到 ' + String(appId || '').length + ' 字符）| ' + (ctx.url || '').slice(0, 90));
+      dbg('unicom | 缺 appId（拿到 ' + String(appId || '').length + ' 字符）| ' + pathOf(ctx.url));
       return [];
     }
 
@@ -1985,7 +2011,7 @@ function handleUnicom(ctx) {
 
 /* ── 值得买 ───────────────────────────────────────────── */
 function handleSmzdm(ctx) {
-    dbg('smzdm | ' + (ctx.url || '').slice(0, 88) + ' ｜ cookie ' + Object.keys(ctx.cookie || {}).length + ' 键' + (getHeader(reqHeaders, 'x-umt') ? ' ｜ x-umt ' + getHeader(reqHeaders, 'x-umt').length + ' 字符' : ''));
+    dbg('smzdm | ' + pathOf(ctx.url) + ' ｜ cookie ' + Object.keys(ctx.cookie || {}).length + ' 键' + (getHeader(reqHeaders, 'x-umt') ? ' ｜ x-umt ' + getHeader(reqHeaders, 'x-umt').length + ' 字符' : ''));
   const ck = ctx.cookie;
   /* 值得买的关键键：sess / user / smzdm_id */
   if (!ck['sess'] && !ck['user']) return [];
