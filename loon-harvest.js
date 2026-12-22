@@ -1,6 +1,14 @@
 /**
  * loon-harvest.js —— Loon 凭证采集器（手机 App → 青龙）
  * ============================================================
+ * v1.15.9 ｜ 2026-12-22 ｜ 值得买：只认带 sess 的请求 + 6h 写冷却 + 静默，不刷提示
+ *      1.15.9（12-22 老大：值得买 App 打开抓 CK 太频繁、提示太多；签到页打不开与采集无关）：
+ *              ① 值得买只有带 `sess` 的请求才写（原来 `sess || user` 都收，很多不带 sess 的
+ *                 页面请求也被当成「新 cookie」反复提交 → 写完就弹「已采集 · 值得买」）；
+ *              ② 值得买的写冷却单独 6 小时（smzdmCooldown），与其它平台 30 分钟分开；
+ *              ③ 值得买成功通知默认静默（notify_ok 仍可覆盖：=1 12h 一条、=2 每次都弹）；
+ *              ④ 值得买只接受请求里同时有 sess 且键数 ≥ 8 的包（太碎的请求不写）；
+ *              ⑤ 六小时冷却只比较内容（sess 变了才写），同内容不重复提交。
  * v1.15.8 ｜ 2026-12-15 ｜ 抓不到 uuid 时用「老值」补，不再往新票里塞别的设备的 uuid
  *      1.15.8（老大定：「uuid 抓不到用老的」）：
  *              ① 撤回 V1.15.3 的 `Object.keys(devPoolRead())[0]` 兜底 —— 设备池里**第一台**
@@ -195,7 +203,7 @@ function currentSsid() {
 
 /* ★ 2026-12-09：版本常量改成从文件头常量同步，避免「头写 1.14.2、日志打 1.13.2」的误会。
    以后只改上面 FILE_VER 一处即可。 */
-const FILE_VER = '1.15.8';
+const FILE_VER = '1.15.9';
 const CFG = {
   version: 'harvest-' + FILE_VER,
 
@@ -230,6 +238,7 @@ const CFG = {
   },
 
   pushCooldown: 30 * 60 * 1000,   // 同一身份 30 分钟内不重复写
+  smzdmCooldown: 6 * 3600 * 1000, // 值得买：6 小时写冷却（12-22 嫌抓得太频繁、提示太多）
   cronCooldown: 10 * 60 * 1000,   // 同一 cron 10 分钟内不重复触发（v1.9.1：特价版并发曾 16 秒跑 17 次）
   tokenTTL: 6 * 3600 * 1000,      // 青龙 token 本地缓存（1.10：20min→6h，减少面板往返）
   timeout: 15000,                 // 单次 HTTP 超时，绝不静默挂住
@@ -2068,9 +2077,13 @@ function handleUnicom(ctx) {
 function handleSmzdm(ctx) {
     dbg('smzdm | ' + pathOf(ctx.url) + ' ｜ cookie ' + Object.keys(ctx.cookie || {}).length + ' 键' + (getHeader(reqHeaders, 'x-umt') ? ' ｜ x-umt ' + getHeader(reqHeaders, 'x-umt').length + ' 字符' : ''));
   const ck = ctx.cookie;
-  /* 值得买的关键键：sess / user / smzdm_id */
-  if (!ck['sess'] && !ck['user']) return [];
-  if (Object.keys(ck).length < 3) return [];
+  /* 值得买的关键键：sess / user / smzdm_id
+     ★ 12-22 v1.15.9：只认真正带 sess 的请求（sess 就是登录态）。
+       原来 sess||user 都收、键数 ≥3 就写 —— App 里大量不带 sess 的小请求也会命中，
+       每次都被当成「新 cookie」提交、写完还弹一条「已采集 · 值得买」。
+       现在：① 必须带 sess；② 必须带 8 个以上键（太碎的包不写，免得把整串冲坏）。 */
+  if (!ck['sess']) return [];
+  if (Object.keys(ck).length < 8) return [];
   return [{
     env: 'SMZDM_COOKIE', pin: '_single', cron: 0, note: 'cookie',
     /* SMZDM_COOKIE 是纯 cookie 串（没有 pin# 前缀），所以 base 直接就是旧值。
@@ -2202,10 +2215,11 @@ function main() {
      A→B→A 交替时 A 的记录会被 B 冲掉，等于没冷却。现在存一张小表（最多 20 条），
      每个 sig 各自计时；老的单槽键 cool_<plat> 不再读，残留无害。 */
   const ckKey = 'coolmap_' + plat.id;
+  const coolMs = plat.id === 'smzdm' ? CFG.smzdmCooldown : CFG.pushCooldown;
   let cmap = {};
   try { cmap = JSON.parse(prefGet(ckKey, '{}') || '{}') || {}; } catch (e) { cmap = {}; }
   Object.keys(cmap).forEach(function (k) {
-    if (NOW - Number(cmap[k] || 0) >= CFG.pushCooldown) delete cmap[k];
+    if (NOW - Number(cmap[k] || 0) >= coolMs) delete cmap[k];
   });
   /* sig 不能只写 env+pin —— 那样「同一个号换了新票」也会被 30 分钟冷却挡住，
      扫码刚拿到的新 pt_key 反而写不进去。把**本次请求的输入**一起算进指纹：
@@ -2223,7 +2237,7 @@ function main() {
   const sig = plat.id + '|' + fp + '|' + jobs.filter(function (j) { return !j.quiet; })
     .map(function (j) { return j.env + ':' + j.pin; }).join(',');
   if (cmap[sig]) {
-    log(plat.id + ' | skip-cool | 剩 ' + Math.ceil((CFG.pushCooldown - (NOW - cmap[sig])) / 60000) + ' 分钟');
+    log(plat.id + ' | skip-cool | 剩 ' + Math.ceil((coolMs - (NOW - cmap[sig])) / 60000) + ' 分钟');
     finish();
     return;
   }
