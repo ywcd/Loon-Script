@@ -1,6 +1,15 @@
 /**
  * loon-harvest.js —— Loon 凭证采集器（手机 App → 青龙）
  * ============================================================
+ * v1.16.0 ｜ 2026-12-27 ｜ 京东 CK 不再误弹「字段不全，未入库」：本包缺 uuid 只记日志，补齐后仍缺才拦+提示
+ *      1.16.0（12-27 老大：京东抓到 CK 会弹一个错误提示）：
+ *              根因：京东 App 把 pt_key/pt_pin 和 uuid 拆在不同请求里（12-12 起就已知），
+ *              每个只带票不带 uuid 的请求都会在 pre-check 弹「京东CK 字段不全，未入库」，
+ *              可 build() 随后会用同 pin 老行/设备池把 uuid 补齐并照常入库 → 纯误报。
+ *              ① 本包缺字段只在日志记一行，不再弹通知；
+ *              ② 闸门真正后移到 build() 补齐之后：仍缺 pt_key/pt_pin/uuid 才 return null
+ *                 （以前注释说会拦、实际没拦，缺 uuid 也会写进去），并 6h/账号 提示一次；
+ *              ③ _jdFields 认 pin / light_key 别名（perf/blackhole 请求只有 pin 键）。
  * v1.15.9 ｜ 2026-12-22 ｜ 值得买：只认带 sess 的请求 + 6h 写冷却 + 静默，不刷提示
  *      1.15.9（12-22 老大：值得买 App 打开抓 CK 太频繁、提示太多；签到页打不开与采集无关）：
  *              ① 值得买只有带 `sess` 的请求才写（原来 `sess || user` 都收，很多不带 sess 的
@@ -203,7 +212,7 @@ function currentSsid() {
 
 /* ★ 2026-12-09：版本常量改成从文件头常量同步，避免「头写 1.14.2、日志打 1.13.2」的误会。
    以后只改上面 FILE_VER 一处即可。 */
-const FILE_VER = '1.15.9';
+const FILE_VER = '1.16.0';
 const CFG = {
   version: 'harvest-' + FILE_VER,
 
@@ -533,7 +542,7 @@ function prefSet(k, v) {
 function notify(title, sub, body) {
   try {
     if (typeof $notification !== 'undefined' && $notification && $notification.post) {
-      $notification.post(String(title), String(sub), String(body));
+      $notification.post(String(title), String(sub), body == null ? '' : String(body));
     }
   } catch (e) { /* ignore */ }
 }
@@ -1470,11 +1479,16 @@ function handleJd(ctx) {
     /* 2026-12-13：闸门只挡「写进去会害人」的情况（缺票 / 缺 uuid）——
        缺 eid 时服务端那几步会跳号，但票本身还能用；旧逻辑一刀切 return null，
        那条请求里的 pt_key 就整个丢了（12-13 实测 2 号票就是这么没入库的）。 */
-    const need = [['pt_key', 'pt_key'], ['pt_pin', 'pt_pin'], ['uuid', 'uuid']];
+    /* ★ 2026-12-27：pin 允许 `pin`（perf/blackhole 请求只有这个键）、票允许 `light_key` 别名，
+       跟 handleJd 里 pin/ptKey 的取法一致，避免把好包误判「缺 pt_pin/pt_key」。 */
+    const need = [
+      ['pt_key', ckObj['pt_key'] || ckObj['light_key'] || ''],
+      ['pt_pin', ckObj['pt_pin'] || ckObj['pin'] || ''],
+      ['uuid', ckObj['uuid'] || ''],
+    ];
     const miss = [];
     for (let i = 0; i < need.length; i += 1) {
-      const v = ckObj[need[i][1]] || '';
-      if (!String(v).trim()) miss.push(need[i][0]);
+      if (!String(need[i][1]).trim()) miss.push(need[i][0]);
     }
     if (!String(ckObj['x-api-eid-token'] || '').trim() && !miss.length) {
       log('jd | ⓘ 这条包没带 eid（uuid/票都在，照常入库，eid 缺的脚本会跳号）账号=' + maskAccount(pin));
@@ -1486,21 +1500,9 @@ function handleJd(ctx) {
   }
   const _miss = _jdFields(ck);
   if (ptKey && pinOk && !isWebJd && _miss.length) {
-    /* 2026-12-13：**这条日志只是提示，不阻断**（1.15.0 起闸门已后移到 build()）。
-       缺的字段先让设备池补；补完仍缺 uuid 才真的不写（写进去也没法跑）。 */
+    /* 2026-12-27：**只记日志，不弹通知** —— 本包缺 uuid 是 App 拆包常态，
+       build() 会用同 pin 老行/设备池补齐并照常入库；真补不齐会在 build 里拦下并提示一次。 */
     log('jd | ⓘ 本包缺 ' + _miss.join('/') + '（账号=' + maskAccount(pin) + '）→ 先用设备池补，补齐照常入库');
-    /* 同账号 6 小时内只提示一次，避免每次打开京东都弹 */
-    try {
-      const _k = 'jdfield-warn-' + accountTag(pin);
-      const _last = Number($persistentStore.read(_k) || 0);
-      if (Date.now() - _last > 6 * 3600 * 1000) {
-        $persistentStore.write(String(Date.now()), _k);
-        if (typeof notify === 'function') {
-          notify('京东CK 字段不全，未入库',
-            maskAccount(pin) + ' 缺 ' + _miss.join('/') + '\n去京东开一次「我的→京豆」补 eid/uuid 再来');
-        }
-      }
-    } catch (e) {}
   }
   /* ★ 2026-12-12 v1.15.0：闸门后移。
      原来「缺字段 → 不 push job」，导致 build() 里的 JD_DEVICE 回填永远跑不到
@@ -1537,6 +1539,25 @@ function handleJd(ctx) {
             log('jd | ⇆ 本包缺 ' + Object.keys(_filled).join('/') + ' → 用本机老值补齐');
           }
         } catch (e) {}
+        /* ★ 2026-12-27：闸门真正后移到这里（补齐之后）。
+           补不齐必需字段就不写库（写进去脚本也会跳过该号），并 6h/账号 提示一次；
+           补齐成功就照常合并入库，不再误报。 */
+        const _still = _jdFields(_ck);
+        if (_still.length) {
+          log('jd | ⛔ 补齐后仍缺 ' + _still.join('/') + ' → 本轮不写 JD_COOKIE（账号=' + maskAccount(pin) + '）');
+          try {
+            const _k = 'jdfield-miss-' + accountTag(pin);
+            const _last = Number($persistentStore.read(_k) || 0);
+            if (Date.now() - _last > 6 * 3600 * 1000) {
+              $persistentStore.write(String(Date.now()), _k);
+              if (typeof notify === 'function') {
+                notify('京东CK 缺字段，本轮未入库',
+                  maskAccount(pin) + ' 缺 ' + _still.join('/') + '\n去京东开一次「我的→京豆」补 uuid 再来');
+              }
+            }
+          } catch (e) {}
+          return null;
+        }
         const merged = hit ? mergeKeepAll(hit.cookie, _ck) : serializeCookie(_ck);
         return upsertRow(old, pin, merged);
       },
