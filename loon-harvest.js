@@ -1,6 +1,13 @@
 /**
  * loon-harvest.js —— Loon 凭证采集器（手机 App → 青龙）
  * ============================================================
+ * v1.17.0 ｜ 2027-01-01 ｜ 京东特价版 jskey 直写 psyduck jdUser.ini（[pin] 段 jskey=）+ 同步 JD_WSKEY + 触发任务 251
+ *      1.17.0（老大：直接通过青龙写入 psyduck jdUser.ini）：
+ *              ① JD_WSKEY 有新 jskey 时，除照旧写环境变量外，再 GET /open/configs/detail?path=jdUser.ini →
+ *                 改 [pin] 段 jskey=（psyduck 读 jskey 不是 wskey；其它行保留）→ /open/configs/save → 回读校验；
+ *              ② 默认触发任务从 180 改为 251「PsyDuck_京东JSkey刷新」（配置写 cron_jdconvert 仍覆盖）；
+ *              ③ 一轮里 JD_COOKIE(172) 与 JD_WSKEY(251) 同时有变化时两个任务都会触发（原来只跑第一个）；
+ *              ④ 青龙应用 2 已加 configs 权限（envs,crons,configs），配置 argument 不用改。
  * v1.16.0 ｜ 2026-12-27 ｜ 京东 CK 不再误弹「字段不全，未入库」：本包缺 uuid 只记日志，补齐后仍缺才拦+提示
  *      1.16.0（12-27 老大：京东抓到 CK 会弹一个错误提示）：
  *              根因：京东 App 把 pt_key/pt_pin 和 uuid 拆在不同请求里（12-12 起就已知），
@@ -212,7 +219,7 @@ function currentSsid() {
 
 /* ★ 2026-12-09：版本常量改成从文件头常量同步，避免「头写 1.14.2、日志打 1.13.2」的误会。
    以后只改上面 FILE_VER 一处即可。 */
-const FILE_VER = '1.16.0';
+const FILE_VER = '1.17.0';
 const CFG = {
   version: 'harvest-' + FILE_VER,
 
@@ -228,7 +235,9 @@ const CFG = {
     /* 2026-11-30 老大定「更彻底」：wskey→CK 早就换不出来（jd-cphdeveloper-m 全 no access），
        180 每跑一次白烧 7 秒、还可能发 ❌。默认不再触发（0）。
        要恢复：配置 argument 加 &cron_jdconvert=180。 */
-    jdConvert: (function () { var n = parseInt(ARG.cron_jdconvert, 10); return isNaN(n) ? 0 : n; })(),  // 京东-Wskey换CK（默认关）
+    /* 2027-01-01 v1.17.0：装了 PsyDuck 后 jskey 由 251「PsyDuck_京东JSkey刷新」换 CK（旧 180 已停用）；
+       配置里显式写 cron_jdconvert=xxx 仍以配置为准。 */
+    jdConvert: (function () { var n = parseInt(ARG.cron_jdconvert, 10); return isNaN(n) ? 251 : n; })(),
   },
 
   /* ★ 2026-11-10 v6：设备指纹的「配置兜底」。
@@ -246,6 +255,7 @@ const CFG = {
     client: String(ARG.jdclient || ARG.JDCLIENT || '').trim(),
   },
 
+  jdIniFile: 'jdUser.ini',        // 2027-01-01：psyduck 的 ini（青龙 config 目录下；[pin] 段 jskey=）
   pushCooldown: 30 * 60 * 1000,   // 同一身份 30 分钟内不重复写
   smzdmCooldown: 6 * 3600 * 1000, // 值得买：6 小时写冷却（12-22 嫌抓得太频繁、提示太多）
   cronCooldown: 10 * 60 * 1000,   // 同一 cron 10 分钟内不重复触发（v1.9.1：特价版并发曾 16 秒跑 17 次）
@@ -708,6 +718,94 @@ function putEnv(tok, rec, value) {
     const j = parseJson(r.body, '写变量');
     if (j.code !== 200) throw new Error('写变量失败 HTTP ' + String(r.status || 'unknown'));
     return true;
+  });
+}
+
+/* ============================================================
+ * 2027-01-01 v1.17.0：京东特价版 jskey 直写 psyduck jdUser.ini
+ *   Loon 抓到新 jskey（JD_WSKEY 有变化）后：
+ *     ① 照旧写 JD_WSKEY 环境变量（251 的 sync_ini / jd_key_list 以 env 为准）
+ *     ② GET /open/configs/detail?path=jdUser.ini → 改 [pin] 段 jskey= → save → 回读校验
+ *     ③ 触发任务 251（PsyDuck_京东JSkey刷新）做 jskey→CK
+ *   需要青龙应用有 configs 权限（应用 2 已加 scopes: envs,crons,configs）。
+ * ============================================================ */
+function getConfigFile(tok, name) {
+  return qlTry({
+    url: CFG.panel + '/open/configs/detail?path=' + encodeURIComponent(name),
+    method: 'GET',
+    headers: { Authorization: 'Bearer ' + tok },
+  }).then(function (r) {
+    const j = parseJson(r.body, '读配置');
+    if (j.code !== 200) throw new Error('读配置失败 HTTP ' + String(r.status || 'unknown'));
+    return typeof j.data === 'string' ? j.data : '';
+  });
+}
+
+function saveConfigFile(tok, name, content) {
+  return qlTry({
+    url: CFG.panel + '/open/configs/save', method: 'POST',
+    headers: { Authorization: 'Bearer ' + tok, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ name: name, content: content }),
+  }).then(function (r) {
+    const j = parseJson(r.body, '写配置');
+    if (j.code !== 200) throw new Error('写配置失败 HTTP ' + String(r.status || 'unknown'));
+    return true;
+  });
+}
+
+/* psyduck 的 jdUser.ini：段 [pin]，字段 jskey=（不是 wskey）。只改 jskey 行，其它行保留。 */
+function upsertIniJskey(ini, pin, key) {
+  const lines = String(ini || '').split('\n');
+  const header = '[' + pin + ']';
+  const isHeader = function (s) { return /^\s*\[[^\]]+\]\s*$/.test(s); };
+  let start = -1;
+  for (let i = 0; i < lines.length; i += 1) {
+    if (lines[i].trim() === header) { start = i; break; }
+  }
+  if (start === -1) {
+    let out = String(ini || '');
+    if (out && out.charAt(out.length - 1) !== '\n') out += '\n';
+    return out + header + '\njskey=' + key + '\n';
+  }
+  let end = lines.length;
+  for (let i = start + 1; i < lines.length; i += 1) {
+    if (isHeader(lines[i])) { end = i; break; }
+  }
+  for (let i = start + 1; i < end; i += 1) {
+    if (/^\s*(?:jskey|wskey)\s*=/.test(lines[i])) {
+      lines[i] = 'jskey=' + key;
+      return lines.join('\n');
+    }
+  }
+  lines.splice(start + 1, 0, 'jskey=' + key);
+  return lines.join('\n');
+}
+
+function iniHasJskey(ini, pin, key) {
+  const lines = String(ini || '').split('\n');
+  const header = '[' + pin + ']';
+  let inSec = false;
+  for (let i = 0; i < lines.length; i += 1) {
+    const s = lines[i].trim();
+    if (/^\[[^\]]+\]$/.test(s)) { inSec = s === header; continue; }
+    if (inSec && /^\s*(?:jskey|wskey)\s*=/.test(lines[i])) {
+      return lines[i].replace(/^\s*(?:jskey|wskey)\s*=\s*/, '').trim() === key;
+    }
+  }
+  return false;
+}
+
+function syncJdIni(tok, pin, key) {
+  const name = CFG.jdIniFile || 'jdUser.ini';
+  return getConfigFile(tok, name).then(function (ini) {
+    const next = upsertIniJskey(ini, pin, key);
+    if (next === ini && iniHasJskey(ini, pin, key)) return { ok: true, unchanged: true };
+    return saveConfigFile(tok, name, next).then(function () {
+      return getConfigFile(tok, name);
+    }).then(function (ini2) {
+      if (!iniHasJskey(ini2, pin, key)) throw new Error('回读校验失败：ini 里没看到新 jskey');
+      return { ok: true, unchanged: false };
+    });
   });
 }
 
@@ -1568,6 +1666,7 @@ function handleJd(ctx) {
   if (wskey && !isWebJd) {
     const wskeyJob = {
       env: 'JD_WSKEY', pin: pinOk ? pin : '',
+      key: wskey, ini: true,   /* v1.17.0：写 jdUser.ini jskey 用 */
       /* ★ 2026-12-08：原来写 `ptKey ? 0` —— 抓到同时有 pt_key 的请求时把 wskey 的 cron 置 0，
          等于「有 CK 就不采 jskey」。问题是极速版经常同一请求里带 pt_key+wskey，
          结果新 jskey 永远采不到（今天 17:45/18:08 两次都是这样丢的）。
@@ -2307,7 +2406,8 @@ function main() {
                把第一个刚写的冲掉。 */
             rec.value = nv;
             const isNewRow = job.pin && job.pin !== '_' && String(rec_old || '').indexOf(job.pin) === -1;
-            applied.push({ env: job.env, value: nv, cron: job.cron, note: job.note, quiet: !!job.quiet, isNew: isNewRow });
+            applied.push({ env: job.env, value: nv, cron: job.cron, note: job.note, quiet: !!job.quiet, isNew: isNewRow,
+                           pin: job.pin || '', key: job.key || '', ini: !!job.ini });
           });
         });
       });
@@ -2347,16 +2447,43 @@ function main() {
       });
     })
     .then(function () {
-      /* 只触发第一个非 0 的任务，避免重复跑 */
-      const cronId = (real.map(function (a) { return a.cron; }).filter(function (x) { return x > 0; })[0]) || 0;
-      return runCron(tok, cronId).then(function (ok) { return { id: cronId, ok: ok }; });
+      /* 2027-01-01 v1.17.0：JD_WSKEY 有变化且配到 pin → 直写 psyduck jdUser.ini 的 jskey（失败只记日志，不阻断） */
+      const iniJobs = real.filter(function (a) { return a.env === 'JD_WSKEY' && a.ini && a.key && validPin(a.pin); });
+      if (!iniJobs.length) return [];
+      const out = [];
+      return iniJobs.reduce(function (p, a) {
+        return p.then(function () {
+          return syncJdIni(tok, a.pin, a.key).then(function (r) {
+            log('jd | jdUser.ini 已更新 jskey（' + maskAccount(a.pin) + '）' + (r && r.unchanged ? ' · 无变化' : ''));
+            out.push({ pin: a.pin, ok: true });
+          }, function (e) {
+            log('jd | jdUser.ini 写入失败（' + maskAccount(a.pin) + '）：' + (e && e.message ? e.message : e));
+            out.push({ pin: a.pin, ok: false, err: (e && e.message ? e.message : String(e)) });
+          });
+        });
+      }, Promise.resolve()).then(function () { return out; });
+    })
+    .then(function (iniRes) {
+      /* 触发本轮所有非 0 任务（去重；JD_COOKIE→172、JD_WSKEY→251 可能同时出现） */
+      const ids = [];
+      real.forEach(function (a) { if (a.cron > 0 && ids.indexOf(a.cron) < 0) ids.push(a.cron); });
+      return ids.reduce(function (p, id) {
+        return p.then(function (arr) {
+          return runCron(tok, id).then(function (ok) { arr.push({ id: id, ok: ok }); return arr; });
+        });
+      }, Promise.resolve([])).then(function (arr) { return { crons: arr, ini: iniRes || [] }; });
     })
     .then(function (cronRes) {
       const parts = real.map(function (a) { return a.env + '(' + a.note + ')'; });
-      const cronText = cronRes.id
-        ? ('任务 ' + cronRes.id + (cronRes.ok ? ' 已触发' : ' 触发失败'))
+      const cronList = (cronRes && cronRes.crons) || [];
+      const cronText = cronList.length
+        ? cronList.map(function (x) { return '任务 ' + x.id + (x.ok ? ' 已触发' : ' 触发失败'); }).join(' / ')
         : '无需触发任务';
-      log(plat.id + ' | done | ' + parts.join(' ｜ ') + ' | ' + cronText);
+      const iniList = (cronRes && cronRes.ini) || [];
+      const iniText = iniList.length
+        ? (' ｜ jdUser.ini ' + iniList.filter(function (x) { return x.ok; }).length + '/' + iniList.length)
+        : '';
+      log(plat.id + ' | done | ' + parts.join(' ｜ ') + ' | ' + cronText + iniText);
       /* 2026-11-30 老大定：「京东抓 CK / jskey 提醒好多，减少一些」。
          京东的 pt_key、jskey 每次开屏都轮换，按「值变了就提示」必然刷屏（v1.10 还给 JD_WSKEY 开了后门）。
          现在：
