@@ -1,6 +1,11 @@
 /**
  * loon-harvest.js —— Loon 凭证采集器（手机 App → 青龙）
  * ============================================================
+ * v1.17.2 ｜ 2027-01-01 ｜ 手机在外 tailnet 慢（/open/envs 6~8s/次）→ 耗时长了跳过回读校验，避免整轮超时
+ *      1.17.2（22:44 实测：手机不在家，LAN 不通；tailnet 取 envs 一次 6~8s，写+回读两趟就超 30s）：
+ *              ① 回读校验加时间闸门：脚本已跑 >10s 就跳过回读（PUT 已返回 code=200），直接记冷却继续；
+ *              ② syncJdIni 的 configs 回读同样 >12s 跳过；
+ *              ③ 配置 v107 把 8 条规则 timeout 30→60 兜底。
  * v1.17.1 ｜ 2027-01-01 ｜ 青龙 API 优先走家里 LAN（panel2）再回落 tailnet，解决脚本 10s 超时
  *      1.17.1（22:2x 实测 22:24 京东请求 Script evaluate timeout）：
  *              ① getToken 先试 panel2（家里内网，noNode 直连，4s/1 次），不通再走 panel（tailnet 节点）；
@@ -225,7 +230,7 @@ function currentSsid() {
 
 /* ★ 2026-12-09：版本常量改成从文件头常量同步，避免「头写 1.14.2、日志打 1.13.2」的误会。
    以后只改上面 FILE_VER 一处即可。 */
-const FILE_VER = '1.17.1';
+const FILE_VER = '1.17.2';
 const CFG = {
   version: 'harvest-' + FILE_VER,
 
@@ -832,10 +837,12 @@ function syncJdIni(tok, pin, key) {
     const next = upsertIniJskey(ini, pin, key);
     if (next === ini && iniHasJskey(ini, pin, key)) return { ok: true, unchanged: true };
     return saveConfigFile(tok, name, next).then(function () {
-      return getConfigFile(tok, name);
-    }).then(function (ini2) {
-      if (!iniHasJskey(ini2, pin, key)) throw new Error('回读校验失败：ini 里没看到新 jskey');
-      return { ok: true, unchanged: false };
+      /* 1.17.2：已跑很久就跳过回读（save 已返回成功），避免整轮超时 */
+      if (Date.now() - NOW > 12000) return { ok: true, unchanged: false };
+      return getConfigFile(tok, name).then(function (ini2) {
+        if (!iniHasJskey(ini2, pin, key)) throw new Error('回读校验失败：ini 里没看到新 jskey');
+        return { ok: true, unchanged: false };
+      });
     });
   });
 }
@@ -2457,14 +2464,7 @@ function main() {
          后一个请求会把前一个刚写的值覆盖掉；回读必然偶发不一致。
          它们不承载凭证，严格校验会把整轮采集误判为 fail、顺带吞掉任务触发，
          所以 quiet 项只写不验（写失败也不影响凭证）。 */
-      return getEnvs(tok).then(function (envs2) {
-        applied.forEach(function (a) {
-          if (a.quiet) return;
-          const chk = findEnv(envs2, a.env);
-          if (!chk || String(chk.value || '') !== a.value) {
-            throw new Error('回读校验失败：' + a.env);
-          }
-        });
+      function markCool() {
         cmap[sig] = NOW;
         (function () {
           const ks = Object.keys(cmap);
@@ -2474,6 +2474,23 @@ function main() {
             .forEach(function (k) { delete cmap[k]; });
         })();
         prefSet(ckKey, JSON.stringify(cmap));
+      }
+      /* 1.17.2：手机在外走 tailnet 时 /open/envs 响应大（6~8s/次），回读一次又要 6~8s → 整轮超时；
+         已耗时 >10s 就跳过回读（PUT 已返回 code=200），直接记冷却继续。 */
+      if (Date.now() - NOW > 10000) {
+        log('verify-skip | 已耗时 ' + Math.round((Date.now() - NOW) / 1000) + 's，跳过回读校验（PUT 已成功）');
+        markCool();
+        return true;
+      }
+      return getEnvs(tok).then(function (envs2) {
+        applied.forEach(function (a) {
+          if (a.quiet) return;
+          const chk = findEnv(envs2, a.env);
+          if (!chk || String(chk.value || '') !== a.value) {
+            throw new Error('回读校验失败：' + a.env);
+          }
+        });
+        markCool();
         return true;
       });
     })
