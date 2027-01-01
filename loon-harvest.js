@@ -1,6 +1,12 @@
 /**
  * loon-harvest.js —— Loon 凭证采集器（手机 App → 青龙）
  * ============================================================
+ * v1.17.1 ｜ 2027-01-01 ｜ 青龙 API 优先走家里 LAN（panel2）再回落 tailnet，解决脚本 10s 超时
+ *      1.17.1（22:2x 实测 22:24 京东请求 Script evaluate timeout）：
+ *              ① getToken 先试 panel2（家里内网，noNode 直连，4s/1 次），不通再走 panel（tailnet 节点）；
+ *                 成功哪个就把 CFG.panel 固定为哪个并记 ql_panel，后续请求少绕一圈；
+ *              ② qlTry 双向回落（LAN↔tailnet 任一不通自动换另一个）；
+ *              ③ http() 支持单请求 timeout 覆盖（LAN 探测 4s 不白等 15s）。
  * v1.17.0 ｜ 2027-01-01 ｜ 京东特价版 jskey 直写 psyduck jdUser.ini（[pin] 段 jskey=）+ 同步 JD_WSKEY + 触发任务 251
  *      1.17.0（老大：直接通过青龙写入 psyduck jdUser.ini）：
  *              ① JD_WSKEY 有新 jskey 时，除照旧写环境变量外，再 GET /open/configs/detail?path=jdUser.ini →
@@ -219,7 +225,7 @@ function currentSsid() {
 
 /* ★ 2026-12-09：版本常量改成从文件头常量同步，避免「头写 1.14.2、日志打 1.13.2」的误会。
    以后只改上面 FILE_VER 一处即可。 */
-const FILE_VER = '1.17.0';
+const FILE_VER = '1.17.1';
 const CFG = {
   version: 'harvest-' + FILE_VER,
 
@@ -263,6 +269,12 @@ const CFG = {
   timeout: 15000,                 // 单次 HTTP 超时，绝不静默挂住
   debug: /^(1|true|yes|on)$/i.test(String(ARG.debug || ARG.DEBUG || '')),
 };
+
+/* 1.17.1：panel0 = tailnet 主面板；启动时按上次成功的 ql_panel 选 LAN/tailnet */
+CFG.panel0 = CFG.panel;
+try {
+  if (CFG.panel2 && prefGet('ql_panel', '') === 'lan') CFG.panel = CFG.panel2;
+} catch (e) { /* ignore */ }
 
 const NOW = Date.now();
 
@@ -561,11 +573,12 @@ function notify(title, sub, body) {
 function http(opts) {
   return new Promise(function (resolve, reject) {
     let settled = false;
+    const _timeoutMs = Number(opts.timeout) > 0 ? Number(opts.timeout) : CFG.timeout;
     const timer = setTimeout(function () {
       if (settled) return;
       settled = true;
-      reject(new Error('请求超时 ' + CFG.timeout + 'ms'));
-    }, CFG.timeout);
+      reject(new Error('请求超时 ' + _timeoutMs + 'ms'));
+    }, _timeoutMs);
 
     function ok(v) { if (settled) return; settled = true; clearTimeout(timer); resolve(v); }
     function no(e) { if (settled) return; settled = true; clearTimeout(timer); reject(e); }
@@ -619,16 +632,23 @@ function parseJson(body, what) {
  * 青龙 API
  * ============================================================ */
 
-/* 面板域名兜底：主面板（tailnet，需 node）失败 → 试 panel2（家里内网，走 DIRECT 不带 node） */
+/* 面板域名兜底（1.17.1 双向）：LAN（panel2，noNode 直连）↔ tailnet（panel，需 node）任一不通换另一个 */
 function qlTry(opts) {
-  return http(opts).catch(function (e) {
-    if (!CFG.panel2 || String(opts.url).indexOf(CFG.panel2) === 0) throw e;
+  const cur = CFG.panel;
+  const o = Object.assign({}, opts);
+  if (CFG.panel2 && cur === CFG.panel2) o.noNode = true;
+  return http(o).catch(function (e) {
+    let other = '';
+    if (CFG.panel2 && cur === CFG.panel2) other = CFG.panel0 || '';
+    else if (CFG.panel2) other = CFG.panel2;
+    if (!other || other === cur) throw e;
     const o2 = Object.assign({}, opts);
-    o2.url = String(opts.url).replace(CFG.panel, CFG.panel2);
-    o2.noNode = true;
+    o2.url = String(opts.url).replace(cur, other);
+    if (other === CFG.panel2) o2.noNode = true;
     return http(o2).then(function (r) {
-      log('panel-fallback | 主面板不通，本次改用 panel2');
-      CFG.panel = CFG.panel2;   /* 命中后本轮固定用备用，少绕一圈 */
+      log('panel-fallback | ' + (cur === CFG.panel2 ? 'LAN 不通，改走 tailnet 主面板' : '主面板不通，本次改用 panel2(LAN)'));
+      CFG.panel = other;
+      prefSet('ql_panel', other === CFG.panel2 ? 'lan' : 'ts');
       return r;
     });
   });
@@ -650,9 +670,9 @@ function getToken() {
 
   /* 2026-11-26：tailnet 节点偶尔会「假成功」——回调 err=null、HTTP 200、body={}。
      以前只按网络错误切 panel2，这种 200 {} 会直接判鉴权失败；现在按「有没有 token」切。 */
-  function tokenOnce(base, noNode, tries) {
-    tries = tries || 3;
-    return http({ url: base + '/open/auth/token' + qs, method: 'GET', noNode: !!noNode })
+  function tokenOnce(base, noNode, tries, timeoutMs) {
+    tries = tries || 2;
+    return http({ url: base + '/open/auth/token' + qs, method: 'GET', noNode: !!noNode, timeout: timeoutMs })
       .then(function (r) {
         let j = null;
         try { j = JSON.parse(r.body); } catch (e) { /* ignore */ }
@@ -661,23 +681,34 @@ function getToken() {
         /* 1.10：网络错误重试（隧道冷启动/瞬断），400/401 这类不重试 */
         if (tries > 1) {
           log('panel-retry | 取票网络错误，重试（剩 ' + (tries - 1) + ' 次）');
-          return new Promise(function (res) { setTimeout(res, 1200); })
-            .then(function () { return tokenOnce(base, noNode, tries - 1); });
+          return new Promise(function (res) { setTimeout(res, 800); })
+            .then(function () { return tokenOnce(base, noNode, tries - 1, timeoutMs); });
         }
         return { tok: '', status: 0, body: String(e && e.message ? e.message : e) };
       });
   }
 
-  return tokenOnce(CFG.panel, false).then(function (r) {
-    if (r.tok) return r.tok;
-    if (CFG.panel2 && CFG.panel !== CFG.panel2) {
-      log('panel-fallback | 主面板取票无 token（HTTP ' + r.status + '），改走 panel2');
-      return tokenOnce(CFG.panel2, true).then(function (r2) {
-        if (r2.tok) { CFG.panel = CFG.panel2; return r2.tok; }
-        throw new Error('鉴权失败 HTTP ' + r2.status + (hint ? ' ' + hint : ''));
-      });
-    }
-    throw new Error('鉴权失败 HTTP ' + r.status + (hint ? ' ' + hint : ''));
+  /* 1.17.1：先试 LAN（panel2，直连 4s 1 次），不通/没 token 再试 tailnet 主面板（15s 2 次） */
+  const order = [];
+  if (CFG.panel2) order.push({ base: CFG.panel2, noNode: true, tries: 1, timeout: 4000 });
+  if (CFG.panel0 || CFG.panel) order.push({ base: CFG.panel0 || CFG.panel, noNode: false, tries: 2, timeout: CFG.timeout });
+  let lastErr = { status: 0, body: '' };
+  function tryOne(item) {
+    return tokenOnce(item.base, item.noNode, item.tries, item.timeout).then(function (r) {
+      if (r.tok) {
+        CFG.panel = item.base;
+        prefSet('ql_panel', item.base === CFG.panel2 ? 'lan' : 'ts');
+        return r.tok;
+      }
+      lastErr = r;
+      return null;
+    });
+  }
+  return order.reduce(function (p, item) {
+    return p.then(function (tok) { return tok || tryOne(item); });
+  }, Promise.resolve(null)).then(function (tok) {
+    if (!tok) throw new Error('鉴权失败 HTTP ' + lastErr.status + (hint ? ' ' + hint : ''));
+    return tok;
   }).then(function (tok) {
     prefSet('ql_tok', tok);
     prefSet('ql_tok_exp', NOW + CFG.tokenTTL);
