@@ -1,6 +1,11 @@
 /**
  * loon-harvest.js —— Loon 凭证采集器（手机 App → 青龙）
  * ============================================================
+ * v1.17.5 ｜ 2027-01-02 ｜ 「所有节点候选都失败」→ 解锁 NODE_LOCK 并追加一次 DIRECT 直连；putEnv 重试 3 次
+ *      1.17.5（18:52 perf.m.jd.com 请求报 `网络失败; 所有节点候选都失败`）：
+ *              配置只配了单节点 node=Tailscale-Home，节点瞬断时 NODE_LOCK 锁死该节点，
+ *              所有候选都失败且不会再试 DIRECT。现在耗尽候选后清 NODE_LOCK 并补直连 1 次；
+ *              putEnv 重试次数 2 → 3（间隔 1.2s），覆盖几秒级隧道抖动。
  * v1.17.4 ｜ 2027-01-02 ｜ 回读异常一律降级为 warn（PUT 已 200 就不判 fail）+ getEnvs/putEnv 瞬断重试
  *      1.17.4（继续「老提示失败」）：
  *              ① 回读校验整段包 softVerify()：任何异常只打 verify-warn，不进 fail 分支、不吞 cron 触发；
@@ -240,7 +245,7 @@ function currentSsid() {
 
 /* ★ 2026-12-09：版本常量改成从文件头常量同步，避免「头写 1.14.2、日志打 1.13.2」的误会。
    以后只改上面 FILE_VER 一处即可。 */
-const FILE_VER = '1.17.4';
+const FILE_VER = '1.17.5';
 const CFG = {
   version: 'harvest-' + FILE_VER,
 
@@ -615,18 +620,28 @@ function http(opts) {
         /* 节点候选链（2026-11-25）：逐个试 NODE_LIST，任一成功即锁定该节点。
            policy 错误在某些 Loon 版本只弹窗不进 err 回调 ⇒ 只能靠"实际请求是否成功"判定。 */
         const candidates = opts.noNode ? [''] : ((NODE_LOCK !== null) ? [NODE_LOCK] : NODE_LIST.slice());
-        const tryIdx = function (i) {
-          if (i >= candidates.length) return no(new Error('网络失败: 所有节点候选都失败 (' + candidates.join('|') + ')'));
+        /* 1.17.5：节点候选全失败时清掉 NODE_LOCK 并补一次 DIRECT（不带 node）直连；
+           单节点配置（node=Tailscale-Home）瞬断也能靠 LAN/DIRECT 兜底，不再直接判整轮失败。 */
+        const __origLock = NODE_LOCK;
+        const tryIdx = function (i, directFallback) {
+          if (i >= candidates.length) {
+            if (!directFallback && candidates.join('')) {
+              NODE_LOCK = null;
+              return tryIdx(0, true);       // 再走一轮无 node 的 DIRECT
+            }
+            NODE_LOCK = __origLock;
+            return no(new Error('网络失败: 所有节点候选都失败 (' + candidates.join('|') + ')'));
+          }
           const o = Object.assign({}, base);
-          const nd = candidates[i];
+          const nd = directFallback ? '' : candidates[i];
           if (nd) o.node = nd;
           fn(o, function (err, resp, body) {
-            if (err) return tryIdx(i + 1);  // 试下一个候选
-            NODE_LOCK = nd;                 // 锁定可用节点
+            if (err) return tryIdx(i + 1, directFallback);  // 试下一个候选
+            NODE_LOCK = directFallback ? '' : nd;           // 锁定可用节点（DIRECT 则解锁）
             ok({ status: (resp && (resp.status || resp.statusCode)) || 0, body: body || '' });
           });
         };
-        tryIdx(0);
+        tryIdx(0, false);
         return;
       }
       no(new Error('Loon 无可用 HTTP 客户端'));
@@ -798,7 +813,7 @@ function findEnv(envs, name) {
 }
 
 function putEnv(tok, rec, value, tries) {
-  tries = tries || 2;
+  tries = tries || 3;
   /* 青龙 2.24 的 PUT /open/envs 只收 id/name/value/remarks，多传 timestamp/log_path 会 400 */
   return qlTry({
     url: CFG.panel + '/open/envs', method: 'PUT',
@@ -815,7 +830,7 @@ function putEnv(tok, rec, value, tries) {
   }, function (e) {
     if (tries > 1) {
       log('envs-retry | 写变量瞬断，重试（剩 ' + (tries - 1) + ' 次）');
-      return new Promise(function (res) { setTimeout(res, 800); })
+      return new Promise(function (res) { setTimeout(res, 1200); })
         .then(function () { return putEnv(tok, rec, value, tries - 1); });
     }
     throw e;
