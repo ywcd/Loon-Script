@@ -1,6 +1,12 @@
 /**
  * loon-harvest.js —— Loon 凭证采集器（手机 App → 青龙）
  * ============================================================
+ * v1.17.8 ｜ 2027-01-02 ｜ 外网首选 Funnel HTTPS 直连边缘（令牌头）+ LAN/tailnet 三级回落
+ *      1.17.8（方案 B）：
+ *              ① CFG.panel 可配 Funnel HTTPS（https://dsh-web.tailb41310.ts.net:8443/qlrelay），
+ *                 请求带 X-QL-Relay-Token（从 $argument.relay 读，不写死在公开脚本）；
+ *              ② 三级面板：panel2 家里 LAN（noNode）→ panel Funnel HTTPS（noNode）→ panel3 tailnet（node）；
+ *                 按可用性自动选面板并锁定，Funnel 异常自动退原 tailnet。
  * v1.17.7 ｜ 2027-01-02 ｜ /open/envs 改窄查询（?search=），外网 DERP 中继流量减少 90%+
  *      1.17.7（外网 Tailscale 实测 via DERP(sfo) 994ms、无直连；全量 /open/envs 39 个变量几十 KB 要 6~8s）：
  *              ① getEnvs 支持 search 参数；新增 getEnvsNarrow(tok, names) 并行按变量名窄查并合并；
@@ -253,13 +259,17 @@ function currentSsid() {
 
 /* ★ 2026-12-09：版本常量改成从文件头常量同步，避免「头写 1.14.2、日志打 1.13.2」的误会。
    以后只改上面 FILE_VER 一处即可。 */
-const FILE_VER = '1.17.7';
+const FILE_VER = '1.17.8';
 const CFG = {
   version: 'harvest-' + FILE_VER,
 
   /* 青龙面板 —— 手机要和服务器同一局域网（京东 Mesh 后面也能通，走 NAT） */
   panel: ARG.panel || ARG.PANEL || '',
-  panel2: ARG.panel2 || ARG.PANEL2 || '',   /* 必填 —— 不把服务器地址写死在公开代码里 */
+  panel2: ARG.panel2 || ARG.PANEL2 || '',   /* 家里 LAN —— 不把服务器地址写死在公开代码里 */
+  panel3: ARG.panel3 || ARG.PANEL3 || '',   /* 1.17.8 兜底：原 tailnet IP 面板（走 node） */
+  relay: ARG.relay || ARG.RELAY || '',      /* 1.17.8 Funnel 代理令牌（只放本机配置 argument） */
+  funnel: String(ARG.panel || ARG.PANEL || '').indexOf('https://') === 0
+          ? String(ARG.panel || ARG.PANEL || '') : '',
   clientId: ARG.cid || ARG.clientId || ARG.CID || '',
   clientSecret: ARG.secret || ARG.clientSecret || ARG.SECRET || '',
 
@@ -607,10 +617,15 @@ function http(opts) {
 
     const method = String(opts.method || 'GET').toUpperCase();
     const _baseTimeout = Number(opts.timeout) > 0 ? Number(opts.timeout) : CFG.timeout;
+    /* 1.17.8：Funnel HTTPS 面板带令牌头；LAN / tailnet 面板不带 */
+    const _headers = Object.assign({}, opts.headers || {});
+    if (CFG.funnel && CFG.relay && String(opts.url).indexOf(CFG.funnel) === 0) {
+      _headers['X-QL-Relay-Token'] = CFG.relay;
+    }
     try {
       if (!NODE_LIST.join('') && typeof $task !== 'undefined' && $task && $task.fetch) {
         timer = setTimeout(function () { no(new Error('请求超时 ' + _baseTimeout + 'ms')); }, _baseTimeout);
-        $task.fetch({ url: opts.url, method: method, headers: opts.headers || {}, body: opts.body || undefined })
+        $task.fetch({ url: opts.url, method: method, headers: _headers, body: opts.body || undefined })
           .then(function (r) { ok({ status: r.statusCode || r.status || 0, body: r.body || '' }); },
                 function (e) { no(new Error('网络失败: ' + (e && e.error ? e.error : e))); });
         return;
@@ -620,7 +635,7 @@ function http(opts) {
         const fn = (method === 'PUT')
           ? (typeof $httpClient.put === 'function' ? $httpClient.put : $httpClient.post)
           : (typeof $httpClient[method.toLowerCase()] === 'function' ? $httpClient[method.toLowerCase()] : $httpClient.get);
-        const base = { url: opts.url, headers: opts.headers || {}, body: opts.body || undefined };
+        const base = { url: opts.url, headers: _headers, body: opts.body || undefined };
         /* 节点候选链（2026-11-25）：逐个试 NODE_LIST，任一成功即锁定该节点。
            policy 错误在某些 Loon 版本只弹窗不进 err 回调 ⇒ 只能靠"实际请求是否成功"判定。
            1.17.6：每个候选独立计时，超时也换候选；候选全失败后清 NODE_LOCK 补一次 DIRECT。 */
@@ -676,26 +691,40 @@ function parseJson(body, what) {
  * 青龙 API
  * ============================================================ */
 
-/* 面板域名兜底（1.17.1 双向）：LAN（panel2，noNode 直连）↔ tailnet（panel，需 node）任一不通换另一个 */
+/* 1.17.8 三面板回落：当前面板 → 家里 LAN(panel2,noNode) → Funnel(panel,noNode) → tailnet(panel3,node) */
+function panelBases() {
+  const all = [CFG.panel, CFG.panel2, CFG.funnel, CFG.panel3, CFG.panel0];
+  const out = [];
+  all.forEach(function (b) {
+    if (!b || out.some(function (x) { return x.base === b; })) return;
+    out.push({ base: b, noNode: !(b === CFG.panel3 || (b === CFG.panel0 && !CFG.funnel && b !== CFG.panel2)) });
+  });
+  return out;
+}
 function qlTry(opts) {
-  const cur = CFG.panel;
-  const o = Object.assign({}, opts);
-  if (CFG.panel2 && cur === CFG.panel2) o.noNode = true;
-  return http(o).catch(function (e) {
-    let other = '';
-    if (CFG.panel2 && cur === CFG.panel2) other = CFG.panel0 || '';
-    else if (CFG.panel2) other = CFG.panel2;
-    if (!other || other === cur) throw e;
-    const o2 = Object.assign({}, opts);
-    o2.url = String(opts.url).replace(cur, other);
-    if (other === CFG.panel2) o2.noNode = true;
-    return http(o2).then(function (r) {
-      log('panel-fallback | ' + (cur === CFG.panel2 ? 'LAN 不通，改走 tailnet 主面板' : '主面板不通，本次改用 panel2(LAN)'));
-      CFG.panel = other;
-      prefSet('ql_panel', other === CFG.panel2 ? 'lan' : 'ts');
+  const path = String(opts.url || '').replace(CFG.panel, '');
+  const bases = panelBases();
+  function attempt(i, lastErr) {
+    if (i >= bases.length) throw lastErr || new Error('所有面板候选均失败');
+    const item = bases[i];
+    const o = Object.assign({}, opts);
+    o.url = item.base + path;
+    o.noNode = item.noNode;
+    return http(o).catch(function (e) {
+      const nm = item.base.indexOf('https://') === 0 ? 'Funnel'
+               : (item.base === CFG.panel2 ? 'LAN' : (item.base === CFG.panel3 ? 'tailnet' : '面板'));
+      log('panel-fallback | ' + nm + ' 不通，切下一个候选：' + String(e && e.message ? e.message : e).slice(0, 60));
+      return attempt(i + 1, e);
+    }).then(function (r) {
+      if (CFG.panel !== item.base) {
+        CFG.panel = item.base;
+        prefSet('ql_panel', item.base === CFG.panel2 ? 'lan'
+                          : (item.base === CFG.panel3 ? 'ts' : 'funnel'));
+      }
       return r;
     });
-  });
+  }
+  return attempt(0);
 }
 
 function getToken() {
@@ -732,16 +761,19 @@ function getToken() {
       });
   }
 
-  /* 1.17.1：先试 LAN（panel2，直连 4s 1 次），不通/没 token 再试 tailnet 主面板（15s 2 次） */
+  /* 1.17.8 三级：家里 LAN（2s,noNode）→ Funnel HTTPS 直连边缘（10s,noNode）→ 原 tailnet（15s×2,node） */
   const order = [];
-  if (CFG.panel2) order.push({ base: CFG.panel2, noNode: true, tries: 1, timeout: 4000 });
-  if (CFG.panel0 || CFG.panel) order.push({ base: CFG.panel0 || CFG.panel, noNode: false, tries: 2, timeout: CFG.timeout });
+  if (CFG.panel2) order.push({ base: CFG.panel2, noNode: true, tries: 1, timeout: 2000 });
+  if (CFG.funnel) order.push({ base: CFG.funnel, noNode: true, tries: 1, timeout: 10000 });
+  const tsBase = CFG.panel3 || CFG.panel0 || (CFG.panel && !CFG.funnel ? CFG.panel : '');
+  if (tsBase) order.push({ base: tsBase, noNode: false, tries: 2, timeout: CFG.timeout });
   let lastErr = { status: 0, body: '' };
   function tryOne(item) {
     return tokenOnce(item.base, item.noNode, item.tries, item.timeout).then(function (r) {
       if (r.tok) {
         CFG.panel = item.base;
-        prefSet('ql_panel', item.base === CFG.panel2 ? 'lan' : 'ts');
+        prefSet('ql_panel', item.base === CFG.panel2 ? 'lan'
+                          : (item.base === CFG.panel3 ? 'ts' : 'funnel'));
         return r.tok;
       }
       lastErr = r;
