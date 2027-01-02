@@ -1,6 +1,10 @@
 /**
  * loon-harvest.js —— Loon 凭证采集器（手机 App → 青龙）
  * ============================================================
+ * v1.17.6 ｜ 2027-01-02 ｜ 请求超时也切换候选/DIRECT（每候选独立计时，不再一次 15s 直接判失败）
+ *      1.17.6（18:52 另一条日志 `fail | 请求超时 15000ms`）：
+ *              Tailscale-Home 卡住时 http() 的全局 15s 定时器直接 reject，没有换节点/直连机会。
+ *              现改为每个候选独立计时（首轮 15s、后续 10s、DIRECT 8s），超时即换下一个候选。
  * v1.17.5 ｜ 2027-01-02 ｜ 「所有节点候选都失败」→ 解锁 NODE_LOCK 并追加一次 DIRECT 直连；putEnv 重试 3 次
  *      1.17.5（18:52 perf.m.jd.com 请求报 `网络失败; 所有节点候选都失败`）：
  *              配置只配了单节点 node=Tailscale-Home，节点瞬断时 NODE_LOCK 锁死该节点，
@@ -245,7 +249,7 @@ function currentSsid() {
 
 /* ★ 2026-12-09：版本常量改成从文件头常量同步，避免「头写 1.14.2、日志打 1.13.2」的误会。
    以后只改上面 FILE_VER 一处即可。 */
-const FILE_VER = '1.17.5';
+const FILE_VER = '1.17.6';
 const CFG = {
   version: 'harvest-' + FILE_VER,
 
@@ -593,19 +597,15 @@ function notify(title, sub, body) {
 function http(opts) {
   return new Promise(function (resolve, reject) {
     let settled = false;
-    const _timeoutMs = Number(opts.timeout) > 0 ? Number(opts.timeout) : CFG.timeout;
-    const timer = setTimeout(function () {
-      if (settled) return;
-      settled = true;
-      reject(new Error('请求超时 ' + _timeoutMs + 'ms'));
-    }, _timeoutMs);
-
+    let timer = null;
     function ok(v) { if (settled) return; settled = true; clearTimeout(timer); resolve(v); }
     function no(e) { if (settled) return; settled = true; clearTimeout(timer); reject(e); }
 
     const method = String(opts.method || 'GET').toUpperCase();
+    const _baseTimeout = Number(opts.timeout) > 0 ? Number(opts.timeout) : CFG.timeout;
     try {
       if (!NODE_LIST.join('') && typeof $task !== 'undefined' && $task && $task.fetch) {
+        timer = setTimeout(function () { no(new Error('请求超时 ' + _baseTimeout + 'ms')); }, _baseTimeout);
         $task.fetch({ url: opts.url, method: method, headers: opts.headers || {}, body: opts.body || undefined })
           .then(function (r) { ok({ status: r.statusCode || r.status || 0, body: r.body || '' }); },
                 function (e) { no(new Error('网络失败: ' + (e && e.error ? e.error : e))); });
@@ -618,12 +618,12 @@ function http(opts) {
           : (typeof $httpClient[method.toLowerCase()] === 'function' ? $httpClient[method.toLowerCase()] : $httpClient.get);
         const base = { url: opts.url, headers: opts.headers || {}, body: opts.body || undefined };
         /* 节点候选链（2026-11-25）：逐个试 NODE_LIST，任一成功即锁定该节点。
-           policy 错误在某些 Loon 版本只弹窗不进 err 回调 ⇒ 只能靠"实际请求是否成功"判定。 */
+           policy 错误在某些 Loon 版本只弹窗不进 err 回调 ⇒ 只能靠"实际请求是否成功"判定。
+           1.17.6：每个候选独立计时，超时也换候选；候选全失败后清 NODE_LOCK 补一次 DIRECT。 */
         const candidates = opts.noNode ? [''] : ((NODE_LOCK !== null) ? [NODE_LOCK] : NODE_LIST.slice());
-        /* 1.17.5：节点候选全失败时清掉 NODE_LOCK 并补一次 DIRECT（不带 node）直连；
-           单节点配置（node=Tailscale-Home）瞬断也能靠 LAN/DIRECT 兜底，不再直接判整轮失败。 */
         const __origLock = NODE_LOCK;
         const tryIdx = function (i, directFallback) {
+          if (settled) return;
           if (i >= candidates.length) {
             if (!directFallback && candidates.join('')) {
               NODE_LOCK = null;
@@ -635,7 +635,17 @@ function http(opts) {
           const o = Object.assign({}, base);
           const nd = directFallback ? '' : candidates[i];
           if (nd) o.node = nd;
+          /* 首轮用足 CFG.timeout；后续候选缩短，避免整条脚本被 Loon 的 timeout 掐断 */
+          const _t = directFallback ? Math.min(_baseTimeout, 8000)
+                   : (i > 0 ? Math.min(_baseTimeout, 10000) : _baseTimeout);
+          clearTimeout(timer);
+          timer = setTimeout(function () {
+            if (settled) return;
+            log('http-timeout | 节点 ' + (nd || 'DIRECT') + ' 超时 ' + _t + 'ms，换下一个候选');
+            tryIdx(i + 1, directFallback);
+          }, _t);
           fn(o, function (err, resp, body) {
+            if (settled) return;
             if (err) return tryIdx(i + 1, directFallback);  // 试下一个候选
             NODE_LOCK = directFallback ? '' : nd;           // 锁定可用节点（DIRECT 则解锁）
             ok({ status: (resp && (resp.status || resp.statusCode)) || 0, body: body || '' });
