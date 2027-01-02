@@ -1,6 +1,11 @@
 /**
  * loon-harvest.js —— Loon 凭证采集器（手机 App → 青龙）
  * ============================================================
+ * v1.17.9 ｜ 2027-01-02 ｜ 实测手机侧 Mesh 2.1s vs Funnel 10.0s（6 并发窄查）→ 恢复 Mesh 首选，Funnel 仅兜底
+ *      1.17.9（speed-probe 实测）：
+ *              单请求：Mesh 0.9~1.2s；Funnel 冷连 2.4~4.8s、复用 0.35s。
+ *              6 并发窄查（真实采集形态）：Mesh 2.14s vs Funnel 10.02s（每次并发都要新 TLS 握手）。
+ *              故把 Funnel 从首选降为最后兜底：LAN → tailnet Mesh → Funnel。
  * v1.17.8 ｜ 2027-01-02 ｜ 外网首选 Funnel HTTPS 直连边缘（令牌头）+ LAN/tailnet 三级回落
  *      1.17.8（方案 B）：
  *              ① CFG.panel 可配 Funnel HTTPS（https://dsh-web.tailb41310.ts.net:8443/qlrelay），
@@ -259,7 +264,7 @@ function currentSsid() {
 
 /* ★ 2026-12-09：版本常量改成从文件头常量同步，避免「头写 1.14.2、日志打 1.13.2」的误会。
    以后只改上面 FILE_VER 一处即可。 */
-const FILE_VER = '1.17.8';
+const FILE_VER = '1.17.9';
 const CFG = {
   version: 'harvest-' + FILE_VER,
 
@@ -268,8 +273,8 @@ const CFG = {
   panel2: ARG.panel2 || ARG.PANEL2 || '',   /* 家里 LAN —— 不把服务器地址写死在公开代码里 */
   panel3: ARG.panel3 || ARG.PANEL3 || '',   /* 1.17.8 兜底：原 tailnet IP 面板（走 node） */
   relay: ARG.relay || ARG.RELAY || '',      /* 1.17.8 Funnel 代理令牌（只放本机配置 argument） */
-  funnel: String(ARG.panel || ARG.PANEL || '').indexOf('https://') === 0
-          ? String(ARG.panel || ARG.PANEL || '') : '',
+  funnel: ARG.funnel || ARG.FUNNEL || (String(ARG.panel || ARG.PANEL || '').indexOf('https://') === 0
+          ? String(ARG.panel || ARG.PANEL || '') : ''),
   clientId: ARG.cid || ARG.clientId || ARG.CID || '',
   clientSecret: ARG.secret || ARG.clientSecret || ARG.SECRET || '',
 
@@ -693,7 +698,7 @@ function parseJson(body, what) {
 
 /* 1.17.8 三面板回落：当前面板 → 家里 LAN(panel2,noNode) → Funnel(panel,noNode) → tailnet(panel3,node) */
 function panelBases() {
-  const all = [CFG.panel, CFG.panel2, CFG.funnel, CFG.panel3, CFG.panel0];
+  const all = [CFG.panel, CFG.panel2, CFG.panel3, CFG.panel0, CFG.funnel];
   const out = [];
   all.forEach(function (b) {
     if (!b || out.some(function (x) { return x.base === b; })) return;
@@ -761,12 +766,12 @@ function getToken() {
       });
   }
 
-  /* 1.17.8 三级：家里 LAN（2s,noNode）→ Funnel HTTPS 直连边缘（10s,noNode）→ 原 tailnet（15s×2,node） */
+  /* 1.17.9 三级（按实测排序）：家里 LAN（2s,noNode）→ tailnet Mesh（15s×2,node）→ Funnel 兜底（10s,noNode） */
   const order = [];
   if (CFG.panel2) order.push({ base: CFG.panel2, noNode: true, tries: 1, timeout: 2000 });
-  if (CFG.funnel) order.push({ base: CFG.funnel, noNode: true, tries: 1, timeout: 10000 });
   const tsBase = CFG.panel3 || CFG.panel0 || (CFG.panel && !CFG.funnel ? CFG.panel : '');
   if (tsBase) order.push({ base: tsBase, noNode: false, tries: 2, timeout: CFG.timeout });
+  if (CFG.funnel) order.push({ base: CFG.funnel, noNode: true, tries: 1, timeout: 10000 });
   let lastErr = { status: 0, body: '' };
   function tryOne(item) {
     return tokenOnce(item.base, item.noNode, item.tries, item.timeout).then(function (r) {
