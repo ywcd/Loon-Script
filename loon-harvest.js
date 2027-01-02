@@ -1,6 +1,10 @@
 /**
  * loon-harvest.js —— Loon 凭证采集器（手机 App → 青龙）
  * ============================================================
+ * v1.17.7 ｜ 2027-01-02 ｜ /open/envs 改窄查询（?search=），外网 DERP 中继流量减少 90%+
+ *      1.17.7（外网 Tailscale 实测 via DERP(sfo) 994ms、无直连；全量 /open/envs 39 个变量几十 KB 要 6~8s）：
+ *              ① getEnvs 支持 search 参数；新增 getEnvsNarrow(tok, names) 并行按变量名窄查并合并；
+ *              ② 主流程与回读均走窄查，单次响应从几十 KB 降到 ~1KB，整体耗时大幅下降。
  * v1.17.6 ｜ 2027-01-02 ｜ 请求超时也切换候选/DIRECT（每候选独立计时，不再一次 15s 直接判失败）
  *      1.17.6（18:52 另一条日志 `fail | 请求超时 15000ms`）：
  *              Tailscale-Home 卡住时 http() 的全局 15s 定时器直接 reject，没有换节点/直连机会。
@@ -249,7 +253,7 @@ function currentSsid() {
 
 /* ★ 2026-12-09：版本常量改成从文件头常量同步，避免「头写 1.14.2、日志打 1.13.2」的误会。
    以后只改上面 FILE_VER 一处即可。 */
-const FILE_VER = '1.17.6';
+const FILE_VER = '1.17.7';
 const CFG = {
   version: 'harvest-' + FILE_VER,
 
@@ -793,10 +797,11 @@ function verifyCompatible(env, want, got) {
   return { ok: true, merged: true };
 }
 
-function getEnvs(tok, tries) {
+function getEnvs(tok, tries, search) {
   tries = tries || 2;
+  const url = CFG.panel + '/open/envs' + (search ? '?search=' + encodeURIComponent(search) : '');
   return qlTry({
-    url: CFG.panel + '/open/envs', method: 'GET',
+    url: url, method: 'GET',
     headers: { Authorization: 'Bearer ' + tok },
   }).then(function (r) {
     let j = null;
@@ -809,9 +814,32 @@ function getEnvs(tok, tries) {
     if (tries > 1) {
       log('envs-retry | 读变量瞬断，重试（剩 ' + (tries - 1) + ' 次）');
       return new Promise(function (res) { setTimeout(res, 800); })
-        .then(function () { return getEnvs(tok, tries - 1); });
+        .then(function () { return getEnvs(tok, tries - 1, search); });
     }
     throw e;
+  });
+}
+
+/* 1.17.7：按变量名并行窄查并合并（外网 DERP 中继下，全量 /open/envs 几十 KB 要 6~8s，
+   窄查单变量 ~1KB，并行 4~8 个请求整体 1~2s）。 */
+function getEnvsNarrow(tok, names) {
+  const uniq = [];
+  (names || []).forEach(function (n) {
+    if (n && uniq.indexOf(n) === -1) uniq.push(n);
+  });
+  if (!uniq.length) return getEnvs(tok);
+  return Promise.all(uniq.map(function (n) {
+    return getEnvs(tok, 2, n);
+  })).then(function (groups) {
+    const out = [], seen = {};
+    groups.forEach(function (g) {
+      (g || []).forEach(function (e) {
+        if (!e || seen[e.id]) return;
+        seen[e.id] = 1;
+        out.push(e);
+      });
+    });
+    return out;
   });
 }
 
@@ -2511,7 +2539,12 @@ function main() {
   const real = [];      // 只算真内容（排除 JD_HEADERS / JD_CKDBG / LOON_DBG 这类诊断探针）
 
   getToken()
-    .then(function (t) { tok = t; return getEnvs(tok); })
+    .then(function (t) {
+      tok = t;
+      const want = jobs.map(function (j) { return j.env; })
+        .concat(['JD_DEVICE', 'LOON_JDDEV', 'JD_WSCK', 'JD_HEADERS', 'JD_CKDBG', 'LOON_DBG']);
+      return getEnvsNarrow(tok, want);
+    })
     .then(function (envs) {
       const chain = [];
       jobs.forEach(function (job) {
@@ -2575,7 +2608,8 @@ function main() {
           log('verify-skip | 已耗时 ' + Math.round((Date.now() - NOW) / 1000) + 's，跳过回读校验（PUT 已成功）');
           p = Promise.resolve(true);
         } else {
-          p = getEnvs(tok).then(function (envs2) {
+          p = getEnvsNarrow(tok, applied.filter(function (a) { return !a.quiet; })
+            .map(function (a) { return a.env; })).then(function (envs2) {
             let merged = 0;
             applied.forEach(function (a) {
               if (a.quiet) return;
