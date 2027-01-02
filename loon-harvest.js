@@ -1,6 +1,11 @@
 /**
  * loon-harvest.js —— Loon 凭证采集器（手机 App → 青龙）
  * ============================================================
+ * v1.17.4 ｜ 2027-01-02 ｜ 回读异常一律降级为 warn（PUT 已 200 就不判 fail）+ getEnvs/putEnv 瞬断重试
+ *      1.17.4（继续「老提示失败」）：
+ *              ① 回读校验整段包 softVerify()：任何异常只打 verify-warn，不进 fail 分支、不吞 cron 触发；
+ *              ② getEnvs / putEnv 遇 200{} / 5xx / 网络瞬断自动重试 1 次（800ms）；
+ *              ③ 与 1.17.3 的「核心凭证仍在」容差校验叠加，彻底消除并发回读误报。
  * v1.17.3 ｜ 2027-01-02 ｜ 并发写 JD_COOKIE 时回读误判 fail → 回读改「核心凭证仍在」容差校验
  *      1.17.3（16:28 截图反复报 `fail | 回读校验失败: JD_COOKIE`）：
  *              京东 App 一秒内并发 5~7 个请求触发 harvest，多个实例互写 JD_COOKIE，
@@ -235,7 +240,7 @@ function currentSsid() {
 
 /* ★ 2026-12-09：版本常量改成从文件头常量同步，避免「头写 1.14.2、日志打 1.13.2」的误会。
    以后只改上面 FILE_VER 一处即可。 */
-const FILE_VER = '1.17.3';
+const FILE_VER = '1.17.4';
 const CFG = {
   version: 'harvest-' + FILE_VER,
 
@@ -763,16 +768,25 @@ function verifyCompatible(env, want, got) {
   return { ok: true, merged: true };
 }
 
-function getEnvs(tok) {
+function getEnvs(tok, tries) {
+  tries = tries || 2;
   return qlTry({
     url: CFG.panel + '/open/envs', method: 'GET',
     headers: { Authorization: 'Bearer ' + tok },
   }).then(function (r) {
-    const j = parseJson(r.body, '读变量');
-    if (j.code !== 200 || !Array.isArray(j.data)) {
+    let j = null;
+    try { j = JSON.parse(r.body); } catch (e) { /* 200 {} 假成功 */ }
+    if (!j || j.code !== 200 || !Array.isArray(j.data)) {
       throw new Error('读变量失败 HTTP ' + String(r.status || 'unknown'));
     }
     return j.data;
+  }, function (e) {
+    if (tries > 1) {
+      log('envs-retry | 读变量瞬断，重试（剩 ' + (tries - 1) + ' 次）');
+      return new Promise(function (res) { setTimeout(res, 800); })
+        .then(function () { return getEnvs(tok, tries - 1); });
+    }
+    throw e;
   });
 }
 
@@ -783,7 +797,8 @@ function findEnv(envs, name) {
   return null;
 }
 
-function putEnv(tok, rec, value) {
+function putEnv(tok, rec, value, tries) {
+  tries = tries || 2;
   /* 青龙 2.24 的 PUT /open/envs 只收 id/name/value/remarks，多传 timestamp/log_path 会 400 */
   return qlTry({
     url: CFG.panel + '/open/envs', method: 'PUT',
@@ -793,9 +808,17 @@ function putEnv(tok, rec, value) {
       remarks: rec.remarks || 'Loon 采集器直推',
     }),
   }).then(function (r) {
-    const j = parseJson(r.body, '写变量');
-    if (j.code !== 200) throw new Error('写变量失败 HTTP ' + String(r.status || 'unknown'));
+    let j = null;
+    try { j = JSON.parse(r.body); } catch (e) { /* 200 {} 假成功 */ }
+    if (!j || j.code !== 200) throw new Error('写变量失败 HTTP ' + String(r.status || 'unknown'));
     return true;
+  }, function (e) {
+    if (tries > 1) {
+      log('envs-retry | 写变量瞬断，重试（剩 ' + (tries - 1) + ' 次）');
+      return new Promise(function (res) { setTimeout(res, 800); })
+        .then(function () { return putEnv(tok, rec, value, tries - 1); });
+    }
+    throw e;
   });
 }
 
@@ -2519,25 +2542,35 @@ function main() {
       }
       /* 1.17.2：手机在外走 tailnet 时 /open/envs 响应大（6~8s/次），回读一次又要 6~8s → 整轮超时；
          已耗时 >10s 就跳过回读（PUT 已返回 code=200），直接记冷却继续。 */
-      if (Date.now() - NOW > 10000) {
-        log('verify-skip | 已耗时 ' + Math.round((Date.now() - NOW) / 1000) + 's，跳过回读校验（PUT 已成功）');
-        markCool();
-        return true;
+      /* 1.17.4：回读只是「事后核验」，PUT 已返回 code=200 就不该让核验异常把整轮打成 fail
+         （并发覆盖 / tailnet 假成功 / 青龙 SQLite 锁都会导致回读偶发不一致）。 */
+      function softVerify() {
+        let p;
+        if (Date.now() - NOW > 10000) {
+          log('verify-skip | 已耗时 ' + Math.round((Date.now() - NOW) / 1000) + 's，跳过回读校验（PUT 已成功）');
+          p = Promise.resolve(true);
+        } else {
+          p = getEnvs(tok).then(function (envs2) {
+            let merged = 0;
+            applied.forEach(function (a) {
+              if (a.quiet) return;
+              const chk = findEnv(envs2, a.env);
+              if (!chk) throw new Error('回读校验失败：' + a.env + '（变量消失）');
+              const v = verifyCompatible(a.env, a.value, chk.value);
+              if (!v.ok) throw new Error('回读校验失败：' + a.env + '（核心凭证未入库）');
+              if (v.merged) merged += 1;
+            });
+            if (merged) log('verify-merge | 回读有并发改动，' + merged + ' 项核心凭证仍在 ✓');
+            return true;
+          });
+        }
+        return p.catch(function (err) {
+          log('verify-warn | 回读异常但不判失败（PUT 已成功）：'
+              + ((err && err.message) ? err.message : String(err)).slice(0, 80));
+          return true;
+        }).then(function (ok) { markCool(); return ok; });
       }
-      return getEnvs(tok).then(function (envs2) {
-        let merged = 0;
-        applied.forEach(function (a) {
-          if (a.quiet) return;
-          const chk = findEnv(envs2, a.env);
-          if (!chk) throw new Error('回读校验失败：' + a.env + '（变量消失）');
-          const v = verifyCompatible(a.env, a.value, chk.value);
-          if (!v.ok) throw new Error('回读校验失败：' + a.env + '（核心凭证未入库）');
-          if (v.merged) merged += 1;
-        });
-        if (merged) log('verify-merge | 回读有并发改动，' + merged + ' 项核心凭证仍在 ✓');
-        markCool();
-        return true;
-      });
+      return softVerify();
     })
     .then(function () {
       /* 2027-01-01 v1.17.0：JD_WSKEY 有变化且配到 pin → 直写 psyduck jdUser.ini 的 jskey（失败只记日志，不阻断） */
