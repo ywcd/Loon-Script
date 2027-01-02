@@ -1,6 +1,11 @@
 /**
  * loon-harvest.js —— Loon 凭证采集器（手机 App → 青龙）
  * ============================================================
+ * v1.17.3 ｜ 2027-01-02 ｜ 并发写 JD_COOKIE 时回读误判 fail → 回读改「核心凭证仍在」容差校验
+ *      1.17.3（16:28 截图反复报 `fail | 回读校验失败: JD_COOKIE`）：
+ *              京东 App 一秒内并发 5~7 个请求触发 harvest，多个实例互写 JD_COOKIE，
+ *              回读整串全等必然误判。现在只要本轮写入的 pt_key 在回读的同 pin 行里
+ *              （其它号/设备指纹被并发更新不算失败）就判通过，并打 verify-merge 日志。
  * v1.17.2 ｜ 2027-01-01 ｜ 手机在外 tailnet 慢（/open/envs 6~8s/次）→ 耗时长了跳过回读校验，避免整轮超时
  *      1.17.2（22:44 实测：手机不在家，LAN 不通；tailnet 取 envs 一次 6~8s，写+回读两趟就超 30s）：
  *              ① 回读校验加时间闸门：脚本已跑 >10s 就跳过回读（PUT 已返回 code=200），直接记冷却继续；
@@ -230,7 +235,7 @@ function currentSsid() {
 
 /* ★ 2026-12-09：版本常量改成从文件头常量同步，避免「头写 1.14.2、日志打 1.13.2」的误会。
    以后只改上面 FILE_VER 一处即可。 */
-const FILE_VER = '1.17.2';
+const FILE_VER = '1.17.3';
 const CFG = {
   version: 'harvest-' + FILE_VER,
 
@@ -719,6 +724,43 @@ function getToken() {
     prefSet('ql_tok_exp', NOW + CFG.tokenTTL);
     return tok;
   });
+}
+
+/* 1.17.3：并发写入下的回读容差校验。
+   JD_COOKIE 是整串覆盖式变量，京东 App 一秒并发多个请求会各自「读旧→合并→写」，
+   整串全等必然误判 fail。这里只验「本轮写进去的核心凭证还在不在」：
+   JD_COOKIE 逐行验同 pin 的 pt_key；其余 env 验每行 body（去掉 pin 前缀）。 */
+function verifyCompatible(env, want, got) {
+  want = String(want || '');
+  got = String(got || '');
+  if (got === want) return { ok: true, merged: false };
+  const wLines = want.split('\n').map(function (x) { return x.trim(); }).filter(Boolean);
+  const gLines = got.split('\n').map(function (x) { return x.trim(); }).filter(Boolean);
+  if (env === 'JD_COOKIE') {
+    for (let i = 0; i < wLines.length; i++) {
+      const w = wLines[i];
+      const k = w.indexOf('#');
+      const pin = k > 0 ? w.slice(0, k).trim() : '';
+      const m = w.match(/pt_key=[^;&]*/);
+      if (!m) continue;
+      let hit = false;
+      for (let j = 0; j < gLines.length; j++) {
+        const g = gLines[j];
+        const gk = g.indexOf('#');
+        if (pin && (gk <= 0 || g.slice(0, gk).trim() !== pin)) continue;
+        if (g.indexOf(m[0]) !== -1) { hit = true; break; }
+      }
+      if (!hit) return { ok: false, merged: false };
+    }
+    return { ok: true, merged: true };
+  }
+  for (let i = 0; i < wLines.length; i++) {
+    const w = wLines[i];
+    const k = w.indexOf('#');
+    const body = k > 0 ? w.slice(k + 1) : w;
+    if (body.length >= 16 && got.indexOf(body) === -1) return { ok: false, merged: false };
+  }
+  return { ok: true, merged: true };
 }
 
 function getEnvs(tok) {
@@ -2483,13 +2525,16 @@ function main() {
         return true;
       }
       return getEnvs(tok).then(function (envs2) {
+        let merged = 0;
         applied.forEach(function (a) {
           if (a.quiet) return;
           const chk = findEnv(envs2, a.env);
-          if (!chk || String(chk.value || '') !== a.value) {
-            throw new Error('回读校验失败：' + a.env);
-          }
+          if (!chk) throw new Error('回读校验失败：' + a.env + '（变量消失）');
+          const v = verifyCompatible(a.env, a.value, chk.value);
+          if (!v.ok) throw new Error('回读校验失败：' + a.env + '（核心凭证未入库）');
+          if (v.merged) merged += 1;
         });
+        if (merged) log('verify-merge | 回读有并发改动，' + merged + ' 项核心凭证仍在 ✓');
         markCool();
         return true;
       });
