@@ -1,6 +1,11 @@
 /**
  * loon-harvest.js —— Loon 凭证采集器（手机 App → 青龙）
  * ============================================================
+ * v1.17.10 ｜ 2027-01-02 ｜ Mesh/Funnel 自适应竞速（谁先返回令牌就用谁）+ 请求级双通道回落
+ *      1.17.10（20:0x 复测：网络变差后反转，Mesh 4x 21.9s 0/4、Funnel 4x 8.0s 3/4）：
+ *              两条通道快慢随移动网络波动，静态排序必然有时选错。
+ *              现在 LAN 不通时并行竞速 Mesh 与 Funnel（各 8s），先拿到 token 的锁定为当前面板；
+ *              请求级 qlTry 仍保留 LAN/Mesh/Funnel 三候选回落，任一通道抖动自动切另一条。
  * v1.17.9 ｜ 2027-01-02 ｜ 实测手机侧 Mesh 2.1s vs Funnel 10.0s（6 并发窄查）→ 恢复 Mesh 首选，Funnel 仅兜底
  *      1.17.9（speed-probe 实测）：
  *              单请求：Mesh 0.9~1.2s；Funnel 冷连 2.4~4.8s、复用 0.35s。
@@ -264,7 +269,7 @@ function currentSsid() {
 
 /* ★ 2026-12-09：版本常量改成从文件头常量同步，避免「头写 1.14.2、日志打 1.13.2」的误会。
    以后只改上面 FILE_VER 一处即可。 */
-const FILE_VER = '1.17.9';
+const FILE_VER = '1.17.10';
 const CFG = {
   version: 'harvest-' + FILE_VER,
 
@@ -766,28 +771,55 @@ function getToken() {
       });
   }
 
-  /* 1.17.9 三级（按实测排序）：家里 LAN（2s,noNode）→ tailnet Mesh（15s×2,node）→ Funnel 兜底（10s,noNode） */
-  const order = [];
-  if (CFG.panel2) order.push({ base: CFG.panel2, noNode: true, tries: 1, timeout: 2000 });
+  /* 1.17.10：先试家里 LAN（2s），不通则并行竞速 Mesh 与 Funnel（各 8s），
+     先拿到 token 的通道锁定为当前面板；移动网络波动时自动选当下更快的那条。 */
+  const lanItem = CFG.panel2 ? { base: CFG.panel2, noNode: true, tries: 1, timeout: 2000 } : null;
   const tsBase = CFG.panel3 || CFG.panel0 || (CFG.panel && !CFG.funnel ? CFG.panel : '');
-  if (tsBase) order.push({ base: tsBase, noNode: false, tries: 2, timeout: CFG.timeout });
-  if (CFG.funnel) order.push({ base: CFG.funnel, noNode: true, tries: 1, timeout: 10000 });
+  const racers = [];
+  if (tsBase) racers.push({ base: tsBase, noNode: false, tries: 1, timeout: 8000, tag: 'ts' });
+  if (CFG.funnel) racers.push({ base: CFG.funnel, noNode: true, tries: 1, timeout: 8000, tag: 'funnel' });
   let lastErr = { status: 0, body: '' };
-  function tryOne(item) {
-    return tokenOnce(item.base, item.noNode, item.tries, item.timeout).then(function (r) {
-      if (r.tok) {
-        CFG.panel = item.base;
-        prefSet('ql_panel', item.base === CFG.panel2 ? 'lan'
-                          : (item.base === CFG.panel3 ? 'ts' : 'funnel'));
-        return r.tok;
-      }
-      lastErr = r;
-      return null;
+  function pick(item) {
+    CFG.panel = item.base;
+    prefSet('ql_panel', item.tag || (item.base === CFG.panel2 ? 'lan' : 'ts'));
+    return item.r.tok;
+  }
+  function race(items) {
+    return new Promise(function (res, rej) {
+      let left = items.length, done = false;
+      if (!left) return rej(new Error('无可用通道'));
+      items.forEach(function (item) {
+        tokenOnce(item.base, item.noNode, 1, item.timeout).then(function (r) {
+          if (done) return;
+          if (r.tok) { done = true; return res(pick(Object.assign({ r: r }, item))); }
+          lastErr = r;
+          if (--left === 0) { done = true; rej(new Error('鉴权失败 HTTP ' + r.status)); }
+        });
+      });
     });
   }
-  return order.reduce(function (p, item) {
-    return p.then(function (tok) { return tok || tryOne(item); });
-  }, Promise.resolve(null)).then(function (tok) {
+  let p = Promise.resolve(null);
+  if (lanItem) {
+    p = p.then(function (tok) {
+      if (tok) return tok;
+      return tokenOnce(lanItem.base, true, 1, lanItem.timeout).then(function (r) {
+        if (r.tok) return pick(Object.assign({ r: r, tag: 'lan' }, lanItem));
+        lastErr = r;
+        return null;
+      });
+    });
+  }
+  return p.then(function (tok) {
+    if (tok) return tok;
+    return race(racers).catch(function () {
+      /* 两条都 8s 内没回：再给 Mesh 一次完整尝试（15s×2） */
+      if (!tsBase) throw new Error('鉴权失败 HTTP ' + lastErr.status + (hint ? ' ' + hint : ''));
+      return tokenOnce(tsBase, false, 2, CFG.timeout).then(function (r) {
+        if (!r.tok) throw new Error('鉴权失败 HTTP ' + r.status + (hint ? ' ' + hint : ''));
+        return pick({ base: tsBase, noNode: false, tag: 'ts', r: r });
+      });
+    });
+  }).then(function (tok) {
     if (!tok) throw new Error('鉴权失败 HTTP ' + lastErr.status + (hint ? ' ' + hint : ''));
     return tok;
   }).then(function (tok) {
